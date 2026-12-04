@@ -4,12 +4,13 @@
 
 use anyhow::Result;
 use crossterm::event::{Event, EventStream, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
-use futures::{FutureExt, StreamExt};
+use futures::StreamExt;
 use kinetube::thumbs::Thumbnail;
 use ratatui_image::picker::Picker;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::task::Poll;
 use std::time::Duration;
 use tokio::sync::{Semaphore, mpsc};
 use kinetube::app::{App, Effect, Key, Msg, PlayerId, TICK_MS};
@@ -112,7 +113,10 @@ async fn run(
         // Take everything else already waiting before the next draw. Held
         // arrow keys then cost one draw per batch, not one per key.
         let mut inputs = vec![first];
-        while let Some(Some(Ok(ev))) = keys.next().now_or_never() {
+        // poll!, not now_or_never: crossterm keeps the first waker it is
+        // given until a key arrives, and now_or_never's waker wakes nothing.
+        // Keys would then wait for the next Tick.
+        while let Poll::Ready(Some(Ok(ev))) = futures::poll!(keys.next()) {
             inputs.push(Input::from(ev));
         }
         inputs.extend(std::iter::from_fn(|| rx.try_recv().ok()).map(Input::Msg));
