@@ -213,7 +213,7 @@ impl YtDlp {
             Priority::Normal => tokio::process::Command::new(&self.bin),
             // nice execs yt-dlp, so kill_on_drop below still reaches it.
             Priority::Low => {
-                let mut c = tokio::process::Command::new("/usr/bin/nice");
+                let mut c = tokio::process::Command::new("nice");
                 c.args(["-n", "10"]).arg(&self.bin);
                 c
             }

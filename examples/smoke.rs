@@ -3,7 +3,7 @@
 //!
 //!     cargo run --example smoke
 //!
-//! Loads Home, resolves two Videos, starts a Player in Listen mode, queues the
+//! Loads Home, resolves two Videos (the second as a Prefetch, under nice), starts a Player in Listen mode, queues the
 //! second Video, prints Now Playing, then closes the Player.
 
 use std::time::{Duration, Instant};
@@ -25,7 +25,7 @@ async fn main() -> anyhow::Result<()> {
     }
 
     let t = Instant::now();
-    let (a, b) = tokio::join!(y.resolve(&home[0].id), y.resolve(&home[1].id));
+    let (a, b) = tokio::join!(y.resolve(&home[0].id), y.prefetch(&home[1].id));
     let (a, b) = (a?, b?);
     println!("Resolved 2 in {:.1?}; watch stream: {}, listen stream: {}",
         t.elapsed(), a.watch.is_some(), a.listen.is_some());

@@ -38,11 +38,15 @@ pub fn load(video_id: &str, url: &str, picker: &Picker) -> Result<Thumbnail> {
     Ok(Thumbnail::Scaled(picker.new_resize_protocol(img)))
 }
 
+/// The image file, from the cache or downloaded. Its header is checked,
+/// because the iTerm2 path sends it on without decoding it.
 fn fetch(video_id: &str, url: &str) -> Result<Vec<u8>> {
     let dir = cache_dir();
     let path = dir.join(format!("{video_id}.jpg"));
     if let Ok(b) = std::fs::read(&path) {
-        return Ok(b);
+        if is_image(&b) {
+            return Ok(b);
+        }
     }
     let b = ureq::get(url)
         .call()
@@ -50,9 +54,21 @@ fn fetch(video_id: &str, url: &str) -> Result<Vec<u8>> {
         .body_mut()
         .read_to_vec()
         .context("thumbnail body")?;
+    anyhow::ensure!(is_image(&b), "thumbnail is not an image");
+    // Write then rename, so an interrupted write never leaves half a file
+    // in the cache.
+    let tmp = dir.join(format!("{video_id}.jpg.part"));
     let _ = std::fs::create_dir_all(&dir);
-    let _ = std::fs::write(&path, &b);
+    if std::fs::write(&tmp, &b).is_ok() {
+        let _ = std::fs::rename(&tmp, &path);
+    }
     Ok(b)
+}
+
+fn is_image(bytes: &[u8]) -> bool {
+    image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .is_ok_and(|r| r.into_dimensions().is_ok())
 }
 
 /// An image file sent to iTerm2 as it is, for iTerm2 to scale to the area.

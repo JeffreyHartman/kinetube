@@ -14,7 +14,7 @@ An Elm-style loop:
 - `src/main.rs` is the runtime. It performs each `Effect` (spawns yt-dlp, downloads thumbnails, talks to Players) and sends results back as `Msg`s. Each Player has its own task with a command channel, so commands sent while it is starting wait their turn.
 - `src/ytdlp.rs` builds yt-dlp arguments, runs yt-dlp, and parses its JSON. `parse_resolved` chooses the Streams; see `docs/adr/0002`.
 - `src/watchpage.rs` gets Details from the watch page HTML in under a second, without the 7–15 s yt-dlp lookup.
-- `src/thumbs.rs` downloads thumbnails and picks the terminal image protocol (`thumbs::picker`).
+- `src/thumbs.rs` downloads thumbnails, picks the terminal image protocol (`thumbs::picker`), and draws iTerm2 thumbnails (`thumbs::Iterm2Image`).
 - `src/player.rs` launches Players and speaks the mpv JSON IPC protocol; see `docs/adr/0001`.
 - `src/ui.rs` draws `App` state with ratatui and never changes it. In iTerm2, a thumbnail is the original JPEG, and iTerm2 scales it (`thumbs::Iterm2Image`). Elsewhere thumbnails render through ratatui-image, which detects Kitty or Sixel support and falls back to colored blocks.
 
