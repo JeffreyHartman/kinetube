@@ -1,0 +1,900 @@
+//! The app core: all behavior, no I/O. `update` takes one `Msg` (a key, a
+//! finished lookup, a timer tick) and returns the `Effect`s the runtime must
+//! perform. The runtime (main.rs) performs them and feeds results back as
+//! more `Msg`s. Terms follow GLOSSARY.md.
+
+use crate::domain::{Details, Feed, Mode, Resolved, Video};
+use crate::player::{Placement, Status};
+use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
+use nucleo_matcher::{Config, Matcher, Utf32Str};
+use std::collections::{HashMap, HashSet};
+
+/// The runtime sends `Msg::Tick` this often.
+pub const TICK_MS: u64 = 100;
+/// The cursor must rest this long on a Video before it is Prefetched.
+const PREFETCH_REST_TICKS: u64 = 4;
+/// The cursor must rest this long before the Video's Details are fetched.
+/// Shorter than Prefetch: a Details fetch is one cheap page request.
+const DETAILS_REST_TICKS: u64 = 2;
+/// Players are asked for Now Playing this often.
+const POLL_EVERY_TICKS: u64 = 5;
+/// Streams expire after ~6h; look them up again after 4h.
+const STREAM_FRESH_TICKS: u64 = 4 * 60 * 60 * 1000 / TICK_MS;
+
+/// Keys the app reacts to, independent of the terminal library.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Key {
+    Char(char),
+    Enter,
+    Esc,
+    Backspace,
+    Up,
+    Down,
+    Left,
+    Right,
+    PageUp,
+    PageDown,
+    Tab,
+    BackTab,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct PlayerId(pub u32);
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Msg {
+    Key(Key),
+    Tick,
+    FeedLoaded { feed: Feed, result: Result<Vec<Video>, String> },
+    Resolved { id: String, result: Result<Resolved, String> },
+    DetailsLoaded { id: String, result: Result<Details, String> },
+    PlayerStarted { player: PlayerId, result: Result<(), String> },
+    PlayerStatus { player: PlayerId, result: Result<Status, String> },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Effect {
+    LoadFeed(Feed),
+    FetchThumbnail(String),
+    /// Fetch Details only, from the watch page. Fast; no Streams.
+    FetchDetails(String),
+    /// Look up Details and Streams for a Video ID.
+    Resolve(String),
+    StartPlayer { player: PlayerId, stream: String, title: String, mode: Mode },
+    Load { player: PlayerId, stream: String, title: String, mode: Mode, at: Placement },
+    TogglePause(PlayerId),
+    Next(PlayerId),
+    Seek(PlayerId, f64),
+    PlayIndex(PlayerId, usize),
+    RemoveIndex(PlayerId, usize),
+    PollStatus(PlayerId),
+    OpenUrl(String),
+    CopyText(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tab {
+    Home,
+    Subscriptions,
+    Search,
+    WatchLater,
+    Queue,
+    Channel,
+}
+
+impl Tab {
+    pub const ALL: [Tab; 6] =
+        [Tab::Home, Tab::Subscriptions, Tab::Search, Tab::WatchLater, Tab::Queue, Tab::Channel];
+
+    pub fn title(self) -> &'static str {
+        match self {
+            Tab::Home => "Home",
+            Tab::Subscriptions => "Subs",
+            Tab::Search => "Search",
+            Tab::WatchLater => "Later",
+            Tab::Queue => "Queue",
+            Tab::Channel => "Channel",
+        }
+    }
+
+    fn index(self) -> usize {
+        Tab::ALL.iter().position(|t| *t == self).unwrap()
+    }
+}
+
+/// What typed characters do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InputMode {
+    /// Keys are commands.
+    Normal,
+    /// Typing edits the current tab's Filter.
+    Filter,
+    /// Typing edits a Search query; Enter sends it.
+    Search,
+}
+
+/// Loading state of a tab's Feed.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ListState {
+    /// No Feed chosen yet (Search before a query, Channel before one is opened).
+    Empty,
+    Loading,
+    Ready,
+    Failed(String),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum DetailsState {
+    Unknown,
+    Loading,
+    Ready(Details),
+    Failed(String),
+}
+
+#[derive(Debug, Clone)]
+struct List {
+    feed: Option<Feed>,
+    state: ListState,
+    videos: Vec<Video>,
+    filter: String,
+    /// Indices into `videos` that pass the Filter, best match first.
+    visible: Vec<usize>,
+    /// Index into `visible`.
+    cursor: usize,
+}
+
+impl List {
+    fn new(feed: Option<Feed>) -> Self {
+        List {
+            feed,
+            state: ListState::Empty,
+            videos: vec![],
+            filter: String::new(),
+            visible: vec![],
+            cursor: 0,
+        }
+    }
+
+    fn selected(&self) -> Option<&Video> {
+        self.visible.get(self.cursor).map(|&i| &self.videos[i])
+    }
+
+    /// Recompute `visible` from the Filter, keeping the selected Video
+    /// selected when it still passes.
+    fn refilter(&mut self) {
+        let keep = self.selected().map(|v| v.id.clone());
+        self.visible = if self.filter.trim().is_empty() {
+            (0..self.videos.len()).collect()
+        } else {
+            let pattern =
+                Pattern::parse(&self.filter, CaseMatching::Ignore, Normalization::Smart);
+            let mut matcher = Matcher::new(Config::DEFAULT);
+            let mut buf = Vec::new();
+            let mut scored: Vec<(u32, usize)> = self
+                .videos
+                .iter()
+                .enumerate()
+                .filter_map(|(i, v)| {
+                    let hay = format!("{} {}", v.title, v.channel.as_deref().unwrap_or(""));
+                    pattern
+                        .score(Utf32Str::new(&hay, &mut buf), &mut matcher)
+                        .map(|s| (s, i))
+                })
+                .collect();
+            scored.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+            scored.into_iter().map(|(_, i)| i).collect()
+        };
+        self.cursor = keep
+            .and_then(|id| self.visible.iter().position(|&i| self.videos[i].id == id))
+            .unwrap_or(0);
+    }
+}
+
+/// Where a requested play goes once its Stream is known.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Target {
+    /// The Active Player (or a new Player if none is open).
+    Active(Placement),
+    /// Always a new Player.
+    NewPlayer,
+}
+
+/// A requested play whose Stream is still being looked up.
+#[derive(Debug, Clone)]
+struct Pending {
+    video: Video,
+    mode: Mode,
+    target: Target,
+}
+
+struct PlayerSlot {
+    id: PlayerId,
+    status: Option<Status>,
+    /// A poll was sent and has not answered. Polls wait for it, so a slow
+    /// Player never builds a backlog in front of Queue additions.
+    polling: bool,
+}
+
+pub struct App {
+    tab: Tab,
+    /// One List per Tab, indexed by Tab::index (the Queue tab's stays empty).
+    lists: Vec<List>,
+    mode: InputMode,
+    /// The Search query being typed.
+    query: String,
+    /// Set when the Search query is for the open Channel.
+    query_in_channel: bool,
+    message: Option<String>,
+    help: bool,
+    quit: bool,
+
+    ticks: u64,
+    rest_ticks: u64,
+    thumbs_requested: HashSet<String>,
+    resolved: HashMap<String, (Resolved, u64)>,
+    failed: HashMap<String, String>,
+    in_flight: HashSet<String>,
+    prefetching: Option<String>,
+    /// Details from the watch page. `Err` falls back to the Stream lookup's.
+    fetched_details: HashMap<String, Result<Details, String>>,
+    details_in_flight: HashSet<String>,
+
+    /// Plays waiting on a Stream. Queue additions keep key-press order.
+    pending_now: Vec<Pending>,
+    pending_queue: Vec<Pending>,
+
+    /// Title for each Stream URL sent to a Player. mpv lists not-yet-played
+    /// Queue entries by URL.
+    stream_titles: HashMap<String, String>,
+    players: Vec<PlayerSlot>,
+    active: Option<PlayerId>,
+    next_player: u32,
+    queue_cursor: usize,
+}
+
+impl App {
+    pub fn new() -> (App, Vec<Effect>) {
+        let lists = Tab::ALL
+            .iter()
+            .map(|t| {
+                List::new(match t {
+                    Tab::Home => Some(Feed::Home),
+                    Tab::Subscriptions => Some(Feed::Subscriptions),
+                    Tab::WatchLater => Some(Feed::WatchLater),
+                    _ => None,
+                })
+            })
+            .collect();
+        let mut app = App {
+            tab: Tab::Home,
+            lists,
+            mode: InputMode::Normal,
+            query: String::new(),
+            query_in_channel: false,
+            message: None,
+            help: false,
+            quit: false,
+            ticks: 0,
+            rest_ticks: 0,
+            thumbs_requested: HashSet::new(),
+            resolved: HashMap::new(),
+            failed: HashMap::new(),
+            in_flight: HashSet::new(),
+            prefetching: None,
+            fetched_details: HashMap::new(),
+            details_in_flight: HashSet::new(),
+            pending_now: vec![],
+            pending_queue: vec![],
+            stream_titles: HashMap::new(),
+            players: vec![],
+            active: None,
+            next_player: 1,
+            queue_cursor: 0,
+        };
+        let effects = app.ensure_loaded();
+        (app, effects)
+    }
+
+    // ---- read side, for the UI ------------------------------------------
+
+    pub fn tab(&self) -> Tab {
+        self.tab
+    }
+
+    pub fn list_state(&self) -> ListState {
+        self.list().state.clone()
+    }
+
+    pub fn feed_of(&self, tab: Tab) -> Option<&Feed> {
+        self.lists[tab.index()].feed.as_ref()
+    }
+
+    /// The current tab's Videos that pass its Filter, in display order.
+    pub fn visible(&self) -> Vec<&Video> {
+        let l = self.list();
+        l.visible.iter().map(|&i| &l.videos[i]).collect()
+    }
+
+    /// Index of the selected row: within `visible()`, or within `queue()` on
+    /// the Queue tab.
+    pub fn cursor(&self) -> usize {
+        if self.tab == Tab::Queue { self.queue_cursor } else { self.list().cursor }
+    }
+
+    pub fn selected(&self) -> Option<&Video> {
+        if self.tab == Tab::Queue { None } else { self.list().selected() }
+    }
+
+    pub fn input_mode(&self) -> InputMode {
+        self.mode
+    }
+
+    /// Text of the Filter (Filter mode, or a kept Filter) or the Search query.
+    pub fn input(&self) -> &str {
+        match self.mode {
+            InputMode::Search => &self.query,
+            _ => &self.list().filter,
+        }
+    }
+
+    pub fn details(&self, id: &str) -> DetailsState {
+        if let Some(Ok(d)) = self.fetched_details.get(id) {
+            DetailsState::Ready(d.clone())
+        } else if let Some((r, _)) = self.resolved.get(id) {
+            DetailsState::Ready(r.details.clone())
+        } else if self.in_flight.contains(id) || self.details_in_flight.contains(id) {
+            DetailsState::Loading
+        } else if let Some(e) = self.failed.get(id) {
+            DetailsState::Failed(e.clone())
+        } else if let Some(Err(e)) = self.fetched_details.get(id) {
+            DetailsState::Failed(e.clone())
+        } else {
+            DetailsState::Unknown
+        }
+    }
+
+    pub fn message(&self) -> Option<&str> {
+        self.message.as_deref()
+    }
+
+    pub fn active_player(&self) -> Option<PlayerId> {
+        self.active
+    }
+
+    /// (position among open Players, count), 1-based, for "player 2/3".
+    pub fn player_count(&self) -> (usize, usize) {
+        let pos = self
+            .active
+            .and_then(|a| self.players.iter().position(|p| p.id == a))
+            .map(|i| i + 1)
+            .unwrap_or(0);
+        (pos, self.players.len())
+    }
+
+    pub fn now_playing(&self) -> Option<&Status> {
+        let a = self.active?;
+        self.players.iter().find(|p| p.id == a)?.status.as_ref()
+    }
+
+    /// Titles in the Active Player's Queue.
+    pub fn queue(&self) -> Vec<String> {
+        self.now_playing()
+            .map(|s| {
+                s.queue
+                    .iter()
+                    .map(|e| self.stream_titles.get(e).cloned().unwrap_or_else(|| e.clone()))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Titles of Queue additions still waiting on a Stream lookup, in the
+    /// order they will be added.
+    pub fn waiting_for_queue(&self) -> Vec<String> {
+        self.pending_queue.iter().map(|p| p.video.title.clone()).collect()
+    }
+
+    /// Number of plays waiting on a Stream lookup.
+    pub fn waiting(&self) -> usize {
+        self.pending_now.len() + self.pending_queue.len()
+    }
+
+    pub fn help_open(&self) -> bool {
+        self.help
+    }
+
+    pub fn should_quit(&self) -> bool {
+        self.quit
+    }
+
+    // ---- write side -----------------------------------------------------
+
+    pub fn update(&mut self, msg: Msg) -> Vec<Effect> {
+        match msg {
+            Msg::Key(k) => {
+                self.message = None;
+                self.on_key(k)
+            }
+            Msg::Tick => self.on_tick(),
+            Msg::FeedLoaded { feed, result } => self.on_feed(feed, result),
+            Msg::Resolved { id, result } => self.on_resolved(id, result),
+            Msg::DetailsLoaded { id, result } => {
+                self.details_in_flight.remove(&id);
+                self.fetched_details.insert(id, result);
+                vec![]
+            }
+            Msg::PlayerStarted { player, result } => {
+                if let Err(e) = result {
+                    self.message = Some(format!("Player failed to start: {e}"));
+                    self.forget_player(player);
+                }
+                vec![]
+            }
+            Msg::PlayerStatus { player, result } => {
+                match result {
+                    Ok(s) => {
+                        if let Some(p) = self.players.iter_mut().find(|p| p.id == player) {
+                            p.status = Some(s);
+                            p.polling = false;
+                        }
+                        let len = self.queue().len();
+                        self.queue_cursor = self.queue_cursor.min(len.saturating_sub(1));
+                    }
+                    Err(_) => self.forget_player(player),
+                }
+                vec![]
+            }
+        }
+    }
+
+    fn list(&self) -> &List {
+        &self.lists[self.tab.index()]
+    }
+
+    fn list_mut(&mut self) -> &mut List {
+        let i = self.tab.index();
+        &mut self.lists[i]
+    }
+
+    fn on_key(&mut self, key: Key) -> Vec<Effect> {
+        if self.help {
+            self.help = false;
+            return vec![];
+        }
+        match self.mode {
+            InputMode::Normal => self.on_command(key),
+            InputMode::Filter => self.on_filter_key(key),
+            InputMode::Search => self.on_search_key(key),
+        }
+    }
+
+    fn on_command(&mut self, key: Key) -> Vec<Effect> {
+        let queue_tab = self.tab == Tab::Queue;
+        match key {
+            Key::Char('q') => {
+                self.quit = true;
+                vec![]
+            }
+            Key::Char('?') => {
+                self.help = true;
+                vec![]
+            }
+            Key::Char(c @ '1'..='6') => self.switch_tab(Tab::ALL[c as usize - '1' as usize]),
+            Key::Tab => self.switch_tab(Tab::ALL[(self.tab.index() + 1) % Tab::ALL.len()]),
+            Key::BackTab => {
+                let n = Tab::ALL.len();
+                self.switch_tab(Tab::ALL[(self.tab.index() + n - 1) % n])
+            }
+            Key::Char('j') | Key::Down => self.move_cursor(1),
+            Key::Char('k') | Key::Up => self.move_cursor(-1),
+            Key::PageDown => self.move_cursor(10),
+            Key::PageUp => self.move_cursor(-10),
+            Key::Char('g') => self.move_cursor(i64::MIN / 2),
+            Key::Char('G') => self.move_cursor(i64::MAX / 2),
+
+            // Transport: always the Active Player.
+            Key::Char(' ') => self.to_active(Effect::TogglePause),
+            Key::Char('n') => self.to_active(Effect::Next),
+            Key::Left => self.to_active(|p| Effect::Seek(p, -10.0)),
+            Key::Right => self.to_active(|p| Effect::Seek(p, 10.0)),
+            Key::Char('p') => {
+                self.cycle_player();
+                vec![]
+            }
+
+            // Queue tab rows.
+            Key::Enter if queue_tab => {
+                let i = self.queue_cursor;
+                self.to_active_if(i < self.queue().len(), |p| Effect::PlayIndex(p, i))
+            }
+            Key::Char('d') if queue_tab => {
+                let i = self.queue_cursor;
+                self.to_active_if(i < self.queue().len(), |p| Effect::RemoveIndex(p, i))
+            }
+
+            Key::Char('/') => {
+                self.mode = InputMode::Filter;
+                vec![]
+            }
+            Key::Esc => self.set_filter(String::new()),
+            Key::Char('s') => self.start_search(),
+            Key::Char('r') => self.reload(),
+
+            // Video actions.
+            Key::Enter => self.request_play(Mode::Watch, Target::Active(Placement::Now)),
+            Key::Char('l') => self.request_play(Mode::Listen, Target::Active(Placement::Now)),
+            Key::Char('a') => self.request_play(Mode::Watch, Target::Active(Placement::Queue)),
+            Key::Char('A') => self.request_play(Mode::Listen, Target::Active(Placement::Queue)),
+            Key::Char('P') => self.request_play(Mode::Watch, Target::NewPlayer),
+            Key::Char('c') => self.open_channel(),
+            Key::Char('o') => self.selected_page().map(Effect::OpenUrl).into_iter().collect(),
+            Key::Char('y') => {
+                let fx: Vec<_> = self.selected_page().map(Effect::CopyText).into_iter().collect();
+                if !fx.is_empty() {
+                    self.message = Some("Link copied".into());
+                }
+                fx
+            }
+            _ => vec![],
+        }
+    }
+
+    fn selected_page(&self) -> Option<String> {
+        self.selected().map(Video::page_url)
+    }
+
+    // ---- tabs and Feeds ---------------------------------------------------
+
+    fn switch_tab(&mut self, tab: Tab) -> Vec<Effect> {
+        self.tab = tab;
+        let mut fx = self.ensure_loaded();
+        fx.extend(self.selection_changed());
+        fx
+    }
+
+    /// Request the current tab's Feed if it has one and it was never requested.
+    fn ensure_loaded(&mut self) -> Vec<Effect> {
+        let l = self.list_mut();
+        match (&l.feed, &l.state) {
+            (Some(feed), ListState::Empty) => {
+                let feed = feed.clone();
+                l.state = ListState::Loading;
+                vec![Effect::LoadFeed(feed)]
+            }
+            _ => vec![],
+        }
+    }
+
+    fn reload(&mut self) -> Vec<Effect> {
+        let l = self.list_mut();
+        match &l.feed {
+            Some(feed) => {
+                let feed = feed.clone();
+                l.state = ListState::Loading;
+                vec![Effect::LoadFeed(feed)]
+            }
+            None => vec![],
+        }
+    }
+
+    /// Point `tab` at a new Feed, switch to it and load it.
+    fn open_feed(&mut self, tab: Tab, feed: Feed) -> Vec<Effect> {
+        self.tab = tab;
+        *self.list_mut() = List::new(Some(feed));
+        self.rest_ticks = 0;
+        self.ensure_loaded()
+    }
+
+    fn on_feed(&mut self, feed: Feed, result: Result<Vec<Video>, String>) -> Vec<Effect> {
+        let Some(i) = self.lists.iter().position(|l| l.feed.as_ref() == Some(&feed)) else {
+            return vec![]; // stale: that tab moved on to another Feed
+        };
+        let l = &mut self.lists[i];
+        match result {
+            Ok(videos) => {
+                l.videos = videos;
+                l.cursor = 0;
+                l.visible.clear();
+                l.refilter();
+                l.state = ListState::Ready;
+            }
+            Err(e) => l.state = ListState::Failed(e),
+        }
+        if i == self.tab.index() { self.selection_changed() } else { vec![] }
+    }
+
+    fn open_channel(&mut self) -> Vec<Effect> {
+        let Some(v) = self.selected() else { return vec![] };
+        let from_details = match self.details(&v.id) {
+            DetailsState::Ready(d) => Some(d),
+            _ => None,
+        };
+        let url = v
+            .channel_url
+            .clone()
+            .or_else(|| from_details.as_ref().and_then(|d| d.channel_url.clone()));
+        let name = v
+            .channel
+            .clone()
+            .or_else(|| from_details.as_ref().and_then(|d| d.channel.clone()))
+            .unwrap_or_else(|| "Channel".into());
+        match url {
+            Some(url) => self.open_feed(Tab::Channel, Feed::Channel { name, url, query: None }),
+            None => {
+                self.message = Some("This Video's Channel is unknown until its details load".into());
+                vec![]
+            }
+        }
+    }
+
+    // ---- Filter and Search --------------------------------------------------
+
+    fn on_filter_key(&mut self, key: Key) -> Vec<Effect> {
+        match key {
+            Key::Enter => {
+                self.mode = InputMode::Normal;
+                vec![]
+            }
+            Key::Esc => {
+                self.mode = InputMode::Normal;
+                self.set_filter(String::new())
+            }
+            Key::Backspace => {
+                let mut f = self.list().filter.clone();
+                f.pop();
+                self.set_filter(f)
+            }
+            Key::Char(c) => {
+                let f = format!("{}{c}", self.list().filter);
+                self.set_filter(f)
+            }
+            Key::Down => self.move_cursor(1),
+            Key::Up => self.move_cursor(-1),
+            _ => vec![],
+        }
+    }
+
+    fn set_filter(&mut self, filter: String) -> Vec<Effect> {
+        let before = self.selected().map(|v| v.id.clone());
+        let l = self.list_mut();
+        l.filter = filter;
+        l.refilter();
+        if self.selected().map(|v| v.id.clone()) != before {
+            self.selection_changed()
+        } else {
+            vec![]
+        }
+    }
+
+    fn start_search(&mut self) -> Vec<Effect> {
+        self.query_in_channel =
+            self.tab == Tab::Channel && self.lists[Tab::Channel.index()].feed.is_some();
+        if !self.query_in_channel {
+            self.tab = Tab::Search;
+        }
+        self.mode = InputMode::Search;
+        self.query.clear();
+        vec![]
+    }
+
+    fn on_search_key(&mut self, key: Key) -> Vec<Effect> {
+        match key {
+            Key::Esc => {
+                self.mode = InputMode::Normal;
+                vec![]
+            }
+            Key::Backspace => {
+                self.query.pop();
+                vec![]
+            }
+            Key::Char(c) => {
+                self.query.push(c);
+                vec![]
+            }
+            Key::Enter => {
+                self.mode = InputMode::Normal;
+                let q = self.query.trim().to_string();
+                if q.is_empty() {
+                    return vec![];
+                }
+                if self.query_in_channel {
+                    if let Some(Feed::Channel { name, url, .. }) =
+                        self.lists[Tab::Channel.index()].feed.clone()
+                    {
+                        return self.open_feed(
+                            Tab::Channel,
+                            Feed::Channel { name, url, query: Some(q) },
+                        );
+                    }
+                }
+                self.open_feed(Tab::Search, Feed::Search(q))
+            }
+            _ => vec![],
+        }
+    }
+
+    // ---- cursor, thumbnails, Prefetch -----------------------------------------
+
+    fn move_cursor(&mut self, by: i64) -> Vec<Effect> {
+        if self.tab == Tab::Queue {
+            let len = self.queue().len() as i64;
+            if len > 0 {
+                self.queue_cursor =
+                    (self.queue_cursor as i64).saturating_add(by).clamp(0, len - 1) as usize;
+            }
+            return vec![];
+        }
+        let l = self.list_mut();
+        if l.visible.is_empty() {
+            return vec![];
+        }
+        let max = l.visible.len() as i64 - 1;
+        let new = (l.cursor as i64).saturating_add(by).clamp(0, max) as usize;
+        if new == l.cursor {
+            return vec![];
+        }
+        l.cursor = new;
+        self.selection_changed()
+    }
+
+    fn selection_changed(&mut self) -> Vec<Effect> {
+        self.rest_ticks = 0;
+        let Some(id) = self.selected().map(|v| v.id.clone()) else { return vec![] };
+        if self.thumbs_requested.insert(id.clone()) {
+            vec![Effect::FetchThumbnail(id)]
+        } else {
+            vec![]
+        }
+    }
+
+    fn on_tick(&mut self) -> Vec<Effect> {
+        self.ticks += 1;
+        self.rest_ticks += 1;
+        let mut fx = vec![];
+        if self.rest_ticks >= DETAILS_REST_TICKS {
+            if let Some(id) = self.selected().map(|v| v.id.clone()) {
+                if !self.fetched_details.contains_key(&id) && self.details_in_flight.insert(id.clone()) {
+                    fx.push(Effect::FetchDetails(id));
+                }
+            }
+        }
+        if self.rest_ticks >= PREFETCH_REST_TICKS && self.prefetching.is_none() {
+            if let Some(id) = self.selected().map(|v| v.id.clone()) {
+                let known = self.resolved.contains_key(&id) || self.failed.contains_key(&id);
+                if !known && self.in_flight.insert(id.clone()) {
+                    self.prefetching = Some(id.clone());
+                    fx.push(Effect::Resolve(id));
+                }
+            }
+        }
+        if self.ticks % POLL_EVERY_TICKS == 0 {
+            for p in self.players.iter_mut().filter(|p| !p.polling) {
+                p.polling = true;
+                fx.push(Effect::PollStatus(p.id));
+            }
+        }
+        fx
+    }
+
+    fn fresh(&self, id: &str) -> Option<&Resolved> {
+        self.resolved
+            .get(id)
+            .filter(|(_, at)| self.ticks.saturating_sub(*at) <= STREAM_FRESH_TICKS)
+            .map(|(r, _)| r)
+    }
+
+    // ---- playing -------------------------------------------------------------
+
+    fn request_play(&mut self, mode: Mode, target: Target) -> Vec<Effect> {
+        let Some(video) = self.selected().cloned() else { return vec![] };
+        let p = Pending { video, mode, target };
+        if self.fresh(&p.video.id).is_some() {
+            return self.execute(&p);
+        }
+        let id = p.video.id.clone();
+        match target {
+            Target::Active(Placement::Queue) => self.pending_queue.push(p),
+            Target::Active(Placement::Now) => {
+                self.pending_now.retain(|q| q.target != Target::Active(Placement::Now));
+                self.pending_now.push(p);
+            }
+            Target::NewPlayer => self.pending_now.push(p),
+        }
+        self.message = Some("Finding stream…".into());
+        if self.in_flight.insert(id.clone()) { vec![Effect::Resolve(id)] } else { vec![] }
+    }
+
+    fn on_resolved(&mut self, id: String, result: Result<Resolved, String>) -> Vec<Effect> {
+        self.in_flight.remove(&id);
+        if self.prefetching.as_deref() == Some(id.as_str()) {
+            self.prefetching = None;
+        }
+        match result {
+            Ok(r) => {
+                self.failed.remove(&id);
+                self.resolved.insert(id.clone(), (r, self.ticks));
+            }
+            Err(e) => {
+                let waited = self.pending_now.iter().chain(&self.pending_queue).any(|p| p.video.id == id);
+                if waited {
+                    self.message = Some(format!("Could not play: {e}"));
+                }
+                self.failed.insert(id.clone(), e);
+                self.pending_now.retain(|p| p.video.id != id);
+                self.pending_queue.retain(|p| p.video.id != id);
+            }
+        }
+        let mut fx = vec![];
+        let now: Vec<Pending> = self.pending_now.iter().filter(|p| p.video.id == id).cloned().collect();
+        self.pending_now.retain(|p| p.video.id != id);
+        for p in now {
+            fx.extend(self.execute(&p));
+        }
+        // Queue additions go out in key-press order: stop at the first one
+        // still waiting.
+        while let Some(p) = self.pending_queue.first().cloned() {
+            if self.fresh(&p.video.id).is_none() {
+                break;
+            }
+            self.pending_queue.remove(0);
+            fx.extend(self.execute(&p));
+        }
+        if self.waiting() == 0 && self.message.as_deref() == Some("Finding stream…") {
+            self.message = None;
+        }
+        fx
+    }
+
+    fn execute(&mut self, p: &Pending) -> Vec<Effect> {
+        let Some(stream) = self.fresh(&p.video.id).and_then(|r| r.stream(p.mode)) else {
+            self.message = Some(format!("“{}” has no playable stream", p.video.title));
+            return vec![];
+        };
+        let stream = stream.to_string();
+        let title = p.video.title.clone();
+        self.stream_titles.insert(stream.clone(), title.clone());
+        match (p.target, self.active) {
+            (Target::Active(at), Some(player)) => {
+                vec![Effect::Load { player, stream, title, mode: p.mode, at }]
+            }
+            _ => {
+                let player = PlayerId(self.next_player);
+                self.next_player += 1;
+                self.players.push(PlayerSlot { id: player, status: None, polling: false });
+                self.active = Some(player);
+                vec![Effect::StartPlayer { player, stream, title, mode: p.mode }]
+            }
+        }
+    }
+
+    // ---- Players ------------------------------------------------------------
+
+    fn to_active(&self, f: impl FnOnce(PlayerId) -> Effect) -> Vec<Effect> {
+        self.active.map(f).into_iter().collect()
+    }
+
+    fn to_active_if(&self, ok: bool, f: impl FnOnce(PlayerId) -> Effect) -> Vec<Effect> {
+        if ok { self.to_active(f) } else { vec![] }
+    }
+
+    fn cycle_player(&mut self) {
+        if self.players.is_empty() {
+            return;
+        }
+        let i = self
+            .active
+            .and_then(|a| self.players.iter().position(|p| p.id == a))
+            .map(|i| (i + 1) % self.players.len())
+            .unwrap_or(0);
+        self.active = Some(self.players[i].id);
+        self.queue_cursor = 0;
+    }
+
+    fn forget_player(&mut self, player: PlayerId) {
+        self.players.retain(|p| p.id != player);
+        if self.active == Some(player) {
+            self.active = self.players.last().map(|p| p.id);
+            self.queue_cursor = 0;
+        }
+    }
+}

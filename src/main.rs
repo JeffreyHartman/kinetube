@@ -1,0 +1,339 @@
+//! Runtime: terminal, event loop, and the I/O behind each `Effect`.
+//! Behavior lives in `app.rs`; this file only performs effects and feeds
+//! results back as `Msg`s.
+
+use anyhow::Result;
+use crossterm::event::{Event, EventStream, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use futures::StreamExt;
+use image::DynamicImage;
+use ratatui_image::picker::Picker;
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::{Semaphore, mpsc};
+use kinetube::app::{App, Effect, Key, Msg, PlayerId, TICK_MS};
+use kinetube::domain::Mode;
+use kinetube::player::{self, Backend, Ipc};
+use kinetube::ui::{self, View};
+use kinetube::ytdlp::YtDlp;
+
+/// Commands for one Player's task, run in order.
+enum PlayerCmd {
+    Effect(Effect),
+}
+
+struct Runtime {
+    tx: mpsc::UnboundedSender<Msg>,
+    thumb_tx: mpsc::UnboundedSender<(String, DynamicImage)>,
+    ytdlp: Arc<YtDlp>,
+    backend: Arc<Backend>,
+    /// yt-dlp lookups are CPU-heavy (~7 s of CPU each on a dual-core Intel laptop).
+    resolve_slots: Arc<Semaphore>,
+    players: HashMap<PlayerId, mpsc::UnboundedSender<PlayerCmd>>,
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let ytdlp = Arc::new(YtDlp::from_env());
+    let backend = Arc::new(Backend::detect());
+
+    let _ = std::fs::create_dir_all(log_path().parent().unwrap());
+    let _ = std::fs::write(log_path(), "");
+    log(&format!("kinetube started, backend {backend:?}"));
+    let mut terminal = ratatui::init();
+    let picker = kinetube::thumbs::picker();
+    log(&format!("images: {:?}", picker.protocol_type()));
+    let result = run(&mut terminal, picker, ytdlp, backend).await;
+    ratatui::restore();
+    result
+}
+
+async fn run(
+    terminal: &mut ratatui::DefaultTerminal,
+    picker: Picker,
+    ytdlp: Arc<YtDlp>,
+    backend: Arc<Backend>,
+) -> Result<()> {
+    let (tx, mut rx) = mpsc::unbounded_channel::<Msg>();
+    let (thumb_tx, mut thumb_rx) = mpsc::unbounded_channel::<(String, DynamicImage)>();
+    let mut rt = Runtime {
+        tx: tx.clone(),
+        thumb_tx,
+        ytdlp,
+        backend,
+        resolve_slots: Arc::new(Semaphore::new(2)),
+        players: HashMap::new(),
+    };
+    let font = picker.font_size();
+    let cell_aspect = font.height as f32 / font.width.max(1) as f32;
+    let mut view = View { thumbs: HashMap::new(), frame: 0, cell_aspect };
+
+    let (mut app, effects) = App::new();
+    for e in effects {
+        rt.perform(e);
+    }
+
+    let mut keys = EventStream::new();
+    let mut ticker = tokio::time::interval(Duration::from_millis(TICK_MS));
+
+    // Redraw after anything happens, and on every 5th tick for Now Playing
+    // and spinners. Drawing 10×/s kept iTerm2 busy for nothing.
+    let mut dirty = true;
+    loop {
+        if dirty {
+            terminal.draw(|f| ui::draw(f, &app, &mut view))?;
+            dirty = false;
+        }
+        let msg = tokio::select! {
+            Some(Ok(ev)) = keys.next() => match ev {
+                Event::Key(k) if k.kind != KeyEventKind::Release => {
+                    if k.code == KeyCode::Char('c') && k.modifiers.contains(KeyModifiers::CONTROL) {
+                        break;
+                    }
+                    match map_key(k) { Some(key) => Msg::Key(key), None => continue }
+                }
+                Event::Resize(..) => { dirty = true; continue }
+                _ => continue,
+            },
+            _ = ticker.tick() => {
+                view.frame += 1;
+                dirty |= view.frame % 5 == 0;
+                Msg::Tick
+            }
+            Some(m) = rx.recv() => m,
+            Some((id, img)) = thumb_rx.recv() => {
+                view.thumbs.insert(id, picker.new_resize_protocol(img));
+                dirty = true;
+                continue;
+            }
+        };
+        dirty |= msg != Msg::Tick;
+        for e in app.update(msg) {
+            rt.perform(e);
+        }
+        if app.should_quit() {
+            break;
+        }
+    }
+    Ok(())
+}
+
+fn map_key(k: KeyEvent) -> Option<Key> {
+    Some(match k.code {
+        KeyCode::Char(c) => Key::Char(c),
+        KeyCode::Enter => Key::Enter,
+        KeyCode::Esc => Key::Esc,
+        KeyCode::Backspace => Key::Backspace,
+        KeyCode::Up => Key::Up,
+        KeyCode::Down => Key::Down,
+        KeyCode::Left => Key::Left,
+        KeyCode::Right => Key::Right,
+        KeyCode::PageUp => Key::PageUp,
+        KeyCode::PageDown => Key::PageDown,
+        KeyCode::Tab => Key::Tab,
+        KeyCode::BackTab => Key::BackTab,
+        _ => return None,
+    })
+}
+
+fn socket_path(player: PlayerId) -> PathBuf {
+    // /tmp, not $TMPDIR: macOS's $TMPDIR is long and Unix socket paths are
+    // limited to ~104 bytes.
+    PathBuf::from(format!("/tmp/kine-{}-{}.sock", std::process::id(), player.0))
+}
+
+impl Runtime {
+    fn perform(&mut self, effect: Effect) {
+        if !matches!(effect, Effect::PollStatus(_) | Effect::FetchThumbnail(_) | Effect::FetchDetails(_)) {
+            log(&format!("effect {effect:?}"));
+        }
+        let tx = self.tx.clone();
+        match effect {
+            Effect::LoadFeed(feed) => {
+                let y = self.ytdlp.clone();
+                tokio::spawn(async move {
+                    let started = std::time::Instant::now();
+                    let result = y.feed(&feed).await.map_err(|e| e.to_string());
+                    match &result {
+                        Ok(v) => log(&format!("feed {}: {} videos in {:.1}s", feed.label(), v.len(), started.elapsed().as_secs_f32())),
+                        Err(e) => log(&format!("feed {}: {e}", feed.label())),
+                    }
+                    let _ = tx.send(Msg::FeedLoaded { feed, result });
+                });
+            }
+            Effect::Resolve(id) => {
+                let y = self.ytdlp.clone();
+                let slots = self.resolve_slots.clone();
+                tokio::spawn(async move {
+                    let _permit = slots.acquire().await;
+                    let started = std::time::Instant::now();
+                    let result = y.resolve(&id).await.map_err(|e| e.to_string());
+                    let outcome = match &result {
+                        Ok(_) => "ok".to_string(),
+                        Err(e) => format!("failed: {e}"),
+                    };
+                    log(&format!("resolve {id}: {outcome} in {:.1}s", started.elapsed().as_secs_f32()));
+                    let _ = tx.send(Msg::Resolved { id, result });
+                });
+            }
+            Effect::FetchDetails(id) => {
+                tokio::task::spawn_blocking(move || {
+                    let result = kinetube::watchpage::fetch(&id).map_err(|e| e.to_string());
+                    if let Err(e) = &result {
+                        log(&format!("details {id}: {e}"));
+                    }
+                    let _ = tx.send(Msg::DetailsLoaded { id, result });
+                });
+            }
+            Effect::FetchThumbnail(id) => {
+                let thumb_tx = self.thumb_tx.clone();
+                tokio::task::spawn_blocking(move || {
+                    let url = format!("https://i.ytimg.com/vi/{id}/mqdefault.jpg");
+                    if let Ok(img) = kinetube::thumbs::fetch(&id, &url) {
+                        let _ = thumb_tx.send((id, img));
+                    }
+                });
+            }
+            Effect::StartPlayer { player, stream, title, mode } => {
+                let (ptx, prx) = mpsc::unbounded_channel();
+                self.players.insert(player, ptx);
+                let backend = self.backend.clone();
+                tokio::spawn(player_task(player, backend, stream, title, mode, prx, tx));
+            }
+            Effect::OpenUrl(url) => {
+                let opener = if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
+                let _ = std::process::Command::new(opener)
+                    .arg(url)
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .spawn();
+            }
+            Effect::CopyText(text) => copy_to_clipboard(&text),
+            other => {
+                let player = match &other {
+                    Effect::Load { player, .. }
+                    | Effect::TogglePause(player)
+                    | Effect::Next(player)
+                    | Effect::Seek(player, _)
+                    | Effect::PlayIndex(player, _)
+                    | Effect::RemoveIndex(player, _)
+                    | Effect::PollStatus(player) => *player,
+                    _ => return,
+                };
+                if let Some(ptx) = self.players.get(&player) {
+                    if ptx.send(PlayerCmd::Effect(other)).is_err() {
+                        log(&format!("player {} task is gone", player.0));
+                        self.players.remove(&player);
+                    }
+                } else {
+                    log(&format!("no task for player {}", player.0));
+                }
+            }
+        }
+    }
+}
+
+/// Owns one Player: starts it, then runs its commands in order. Reports
+/// start failure and closure back to the app as Msgs.
+async fn player_task(
+    player: PlayerId,
+    backend: Arc<Backend>,
+    stream: String,
+    title: String,
+    mode: Mode,
+    mut cmds: mpsc::UnboundedReceiver<PlayerCmd>,
+    tx: mpsc::UnboundedSender<Msg>,
+) {
+    let socket = socket_path(player);
+    let ipc: Ipc = match player::launch(&backend, &socket, &stream, &title, mode).await {
+        Ok(ipc) => {
+            let _ = tx.send(Msg::PlayerStarted { player, result: Ok(()) });
+            ipc
+        }
+        Err(e) => {
+            log(&format!("player {} failed to start: {e}", player.0));
+            let _ = tx.send(Msg::PlayerStarted { player, result: Err(e.to_string()) });
+            return;
+        }
+    };
+    log(&format!("player {} started", player.0));
+    while let Some(PlayerCmd::Effect(e)) = cmds.recv().await {
+        let what = format!("{e:?}");
+        let r = match e {
+            Effect::Load { stream, title, mode, at, .. } => ipc.load(&stream, &title, mode, at).await,
+            Effect::TogglePause(_) => ipc.toggle_pause().await,
+            Effect::Next(_) => ipc.next().await,
+            Effect::Seek(_, s) => ipc.seek(s).await,
+            Effect::PlayIndex(_, i) => ipc.play_index(i).await,
+            Effect::RemoveIndex(_, i) => ipc.remove_index(i).await,
+            Effect::PollStatus(_) => {
+                let result = ipc.status().await.map_err(|e| e.to_string());
+                let closed = result.is_err();
+                let _ = tx.send(Msg::PlayerStatus { player, result });
+                if closed {
+                    log(&format!("player {} closed", player.0));
+                    break;
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        };
+        if let Err(err) = &r {
+            log(&format!("player {}: {} failed: {err}", player.0, truncate(&what, 120)));
+        }
+        if r.is_err() && ipc.status().await.is_err() {
+            let _ = tx.send(Msg::PlayerStatus { player, result: Err("player closed".into()) });
+            break;
+        }
+    }
+    let _ = std::fs::remove_file(&socket);
+}
+
+fn log_path() -> PathBuf {
+    let base = std::env::var("XDG_CACHE_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".cache"));
+    base.join("kinetube").join("kinetube.log")
+}
+
+/// Append one line to ~/.cache/kinetube/kinetube.log. The file starts empty each run.
+fn log(line: &str) {
+    use std::io::Write;
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs_f64() % 86400.0)
+        .unwrap_or_default();
+    let (h, m, s) = ((secs / 3600.0) as u32, (secs % 3600.0 / 60.0) as u32, secs % 60.0);
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(log_path()) {
+        let _ = writeln!(f, "{h:02}:{m:02}:{s:06.3}Z {}", truncate(line, 400));
+    }
+}
+
+fn truncate(s: &str, max: usize) -> String {
+    if s.chars().count() <= max { s.to_string() } else { s.chars().take(max).collect::<String>() + "…" }
+}
+
+fn copy_to_clipboard(text: &str) {
+    use std::io::Write;
+    let candidates: &[&[&str]] = if cfg!(target_os = "macos") {
+        &[&["pbcopy"]]
+    } else {
+        &[&["wl-copy"], &["xclip", "-selection", "clipboard"], &["xsel", "-b", "-i"]]
+    };
+    for cmd in candidates {
+        if let Ok(mut child) = std::process::Command::new(cmd[0])
+            .args(&cmd[1..])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+        {
+            if let Some(mut stdin) = child.stdin.take() {
+                let _ = stdin.write_all(text.as_bytes());
+            }
+            let _ = child.wait();
+            return;
+        }
+    }
+}

@@ -1,0 +1,69 @@
+//! Draw screens to an in-memory terminal and print them as text, so layout
+//! changes can be checked without a real terminal. Uses test fixtures.
+//!
+//!     cargo run --example render
+
+use ratatui::Terminal;
+use ratatui::backend::TestBackend;
+use std::collections::HashMap;
+use kinetube::app::{App, Key, Msg, PlayerId};
+use kinetube::domain::Feed;
+use kinetube::player::Status;
+use kinetube::ui::{self, View};
+
+fn show(title: &str, app: &App) {
+    let mut term = Terminal::new(TestBackend::new(110, 24)).unwrap();
+    let mut view = View { thumbs: HashMap::new(), frame: 3, cell_aspect: 2.0 };
+    term.draw(|f| ui::draw(f, app, &mut view)).unwrap();
+    println!("── {title} ──");
+    let buf = term.backend().buffer();
+    for y in 0..buf.area.height {
+        let line: String = (0..buf.area.width).map(|x| buf[(x, y)].symbol()).collect();
+        println!("{}", line.trim_end());
+    }
+}
+
+fn main() {
+    let feed = std::fs::read_to_string("tests/fixtures/search_flat.json").unwrap();
+    let videos = kinetube::ytdlp::parse_feed(&feed).unwrap();
+    let full = std::fs::read_to_string("tests/fixtures/video_full.json").unwrap();
+    let resolved = kinetube::ytdlp::parse_resolved(&full, 1080).unwrap();
+
+    let (mut app, _) = App::new();
+    show("loading", &app);
+
+    app.update(Msg::FeedLoaded { feed: Feed::Home, result: Ok(videos.clone()) });
+    app.update(Msg::Key(Key::Char('j')));
+    let id = app.selected().unwrap().id.clone();
+    app.update(Msg::Resolved { id, result: Ok(resolved) });
+    app.update(Msg::Key(Key::Enter));
+    app.update(Msg::PlayerStarted { player: PlayerId(1), result: Ok(()) });
+    app.update(Msg::PlayerStatus {
+        player: PlayerId(1),
+        result: Ok(Status {
+            title: Some(videos[1].title.clone()),
+            position: Some(83.0),
+            duration: Some(3725.0),
+            queue: vec![videos[1].title.clone(), "Next up".into()],
+            queue_pos: Some(0),
+            ..Default::default()
+        }),
+    });
+    show("home, details loaded, playing", &app);
+
+    app.update(Msg::Key(Key::Char('/')));
+    for c in "lofi".chars() {
+        app.update(Msg::Key(Key::Char(c)));
+    }
+    show("filtering", &app);
+    app.update(Msg::Key(Key::Esc));
+
+    // A Queue addition still waiting on its Stream lookup.
+    app.update(Msg::Key(Key::Char('j')));
+    app.update(Msg::Key(Key::Char('a')));
+    app.update(Msg::Key(Key::Char('5')));
+    show("queue tab", &app);
+
+    app.update(Msg::Key(Key::Char('?')));
+    show("help", &app);
+}

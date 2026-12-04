@@ -1,0 +1,66 @@
+# kinetube
+
+The package is `kinetube`; the command it installs is `kine`.
+
+A full-screen terminal YouTube client in Rust. yt-dlp does all YouTube work except two plain HTTP fetches: thumbnails, and Details from the watch page (`docs/adr/0003`). Playback runs in IINA (macOS) or mpv (Linux), controlled over mpv's IPC socket. It's an early prototype, but every feature in the help screen works.
+
+Use the domain words from `GLOSSARY.md` in code, tests and messages. Filter and Search mean different things there; keep them separate.
+
+## How the code fits together
+
+An Elm-style loop:
+
+- `src/app.rs` is all behavior and does no I/O. `App::update(Msg) -> Vec<Effect>`. Keys, timer ticks and finished lookups go in. Effects come out: "load this Feed", "start a Player", "seek".
+- `src/main.rs` is the runtime. It performs each `Effect` (spawns yt-dlp, downloads thumbnails, talks to Players) and sends results back as `Msg`s. Each Player has its own task with a command channel, so commands sent while it is starting wait their turn.
+- `src/ytdlp.rs` builds yt-dlp arguments, runs yt-dlp, and parses its JSON. `parse_resolved` chooses the Streams; see `docs/adr/0002`.
+- `src/watchpage.rs` gets Details from the watch page HTML in under a second, without the 7–15 s yt-dlp lookup.
+- `src/thumbs.rs` downloads thumbnails and picks the terminal image protocol (`thumbs::picker`).
+- `src/player.rs` launches Players and speaks the mpv JSON IPC protocol; see `docs/adr/0001`.
+- `src/ui.rs` draws `App` state with ratatui and never changes it. Thumbnails render through ratatui-image, which detects iTerm2, Kitty or Sixel support and falls back to colored blocks.
+
+Time inside `app.rs` is counted in `Msg::Tick`s (100 ms). Prefetch, Now Playing polling and Stream freshness all count ticks, so tests never sleep.
+
+## Adding a feature
+
+1. Name the behavior with glossary terms. If a new concept appears, add it to `GLOSSARY.md` first.
+2. Write a failing test at one of the seams below, then make it pass. One test, then its code, then the next test.
+3. New behavior is a new `Msg` arm or key in `app.rs`, plus an `Effect` if it needs I/O. Only `main.rs` performs `Effect`s.
+4. Done when `cargo test` passes and `cargo build` shows no warnings. For changes to yt-dlp or Player code, `cargo run --example smoke` must also pass. It needs network, a YouTube login in the browser and IINA or mpv, so it runs by hand, not in CI.
+
+## Test seams
+
+| Seam | File | Catches |
+|---|---|---|
+| yt-dlp JSON → Videos and Streams | `tests/ytdlp.rs`, `tests/streams.rs` | yt-dlp output changes; regressions to VP9/AV1 or dubbed audio |
+| watch page HTML → Details | `tests/watchpage.rs` | YouTube page layout changes |
+| `App::update` | `tests/app.rs` | every behavior: keys, tabs, Filter/Search, Prefetch, play/Queue/Players, Channels |
+| mpv IPC | `tests/player.rs` | protocol mistakes, checked against a fake mpv on a real Unix socket |
+
+Screen drawing and the real yt-dlp and Player processes have no automated tests. Examples cover them by hand:
+
+- `cargo run --example render` draws the main screens with fixture data and prints them as text. Run it after any `ui.rs` change and read the output.
+- `cargo run --example smoke` runs real yt-dlp and a real Player: Home, two lookups, start, Queue, next.
+- `cargo run --example resolve -- <id>` and `--example details -- <id>` run one lookup the way the app does and print the result or the error.
+- `cargo run --example thumbcheck` must run in a real terminal. It prints the detected image protocol and draws one thumbnail.
+
+## Debugging
+
+Read `~/.cache/kinetube/kinetube.log` first. Every run truncates it and then logs each Effect except polls and thumbnails, plus every lookup's time and error and every Player command that failed. To see the TUI, open it in a new iTerm window with AppleScript (`create window with default profile command ...`) and capture that window with `screencapture -l<window id>`. Send keys to that window's id only, never to the frontmost window.
+
+A kinetube started outside a login shell has a minimal PATH. `ytdlp.rs` adds `~/.local/bin` to yt-dlp's PATH, because without deno every lookup fails with "Requested format is not available".
+
+Fixtures in `tests/fixtures/` are real yt-dlp output and watch page HTML, cut down with `jq`. Build them only from public, neutral videos (the current ones are Lofi Girl), never from a signed-in feed: feeds reveal whose account produced them. In `video_full.json`, the stream URLs are replaced with `https://stream.test/<format_id>`, so tests can tell which format was chosen.
+
+## Hardware target
+
+kinetube must run well on old Intel Macs: dual core, about 7 W, macOS 14 at most, hardware decoding for H.264 and nothing newer. It also runs on Linux.
+
+- Homebrew can't install on these Macs: no Intel bottles, and source builds need full Xcode. Install tools from prebuilt release downloads into `~/.local`.
+- One yt-dlp lookup costs about 7 s of CPU, and takes 30 s or more while a video plays. `main.rs` runs at most 2 at once, and the app runs one Prefetch at a time.
+- yt-dlp must be the folder build at `~/.local/opt/yt-dlp`, run through a wrapper at `~/.local/bin/yt-dlp`. Reason: `docs/adr/0002`.
+
+On Linux, `Backend::detect` falls back to mpv, and cookies default to Firefox.
+
+## Settings
+
+Environment variables only: `KINE_BROWSER` (cookie source), `KINE_MAX_HEIGHT`, `KINE_YTDLP` (defaults in `YtDlp::from_env`), and `KINE_IMAGES` (`iterm`, `kitty`, `sixel` or `blocks`; see `thumbs::picker`). iTerm2 answers the Kitty graphics query but draws nothing, so iTerm2 is always forced to its own protocol.
