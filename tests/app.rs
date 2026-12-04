@@ -269,9 +269,9 @@ fn tick(app: &mut App, n: usize) -> Vec<Effect> {
     out
 }
 
-/// Only the Stream lookups among `fx`.
+/// Only the Stream lookups among `fx`, Prefetches included.
 fn resolves(fx: Vec<Effect>) -> Vec<Effect> {
-    fx.into_iter().filter(|e| matches!(e, Effect::Resolve(_))).collect()
+    fx.into_iter().filter(|e| matches!(e, Effect::Resolve(_) | Effect::Prefetch(_))).collect()
 }
 
 fn resolve_ok(app: &mut App, id: &str) -> Vec<Effect> {
@@ -316,7 +316,7 @@ fn playing_a1() -> App {
 fn prefetch_starts_once_the_cursor_rests() {
     let mut app = home_loaded();
     assert_eq!(resolves(tick(&mut app, 14)), vec![], "1.4 s is still scrolling");
-    assert_eq!(resolves(tick(&mut app, 1)), vec![Effect::Resolve("a1".into())]);
+    assert_eq!(resolves(tick(&mut app, 1)), vec![Effect::Prefetch("a1".into())]);
     assert_eq!(app.details("a1"), DetailsState::Loading);
     assert_eq!(resolves(tick(&mut app, 10)), vec![], "one request per Video");
 }
@@ -329,7 +329,7 @@ fn scrolling_past_videos_does_not_prefetch_them() {
     tick(&mut app, PREFETCH_REST - 1);
     press(&mut app, "j");
     let fx = tick(&mut app, PREFETCH_REST);
-    assert_eq!(resolves(fx), vec![Effect::Resolve("c3".into())]);
+    assert_eq!(resolves(fx), vec![Effect::Prefetch("c3".into())]);
 }
 
 #[test]
@@ -339,7 +339,7 @@ fn only_one_prefetch_runs_at_a_time() {
     press(&mut app, "j");
     assert_eq!(resolves(tick(&mut app, PREFETCH_REST)), vec![], "waits for a1");
     resolve_ok(&mut app, "a1");
-    assert_eq!(resolves(tick(&mut app, 1)), vec![Effect::Resolve("b2".into())]);
+    assert_eq!(resolves(tick(&mut app, 1)), vec![Effect::Prefetch("b2".into())]);
 }
 
 #[test]

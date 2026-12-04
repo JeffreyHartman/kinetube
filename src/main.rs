@@ -144,6 +144,22 @@ fn socket_path(player: PlayerId) -> PathBuf {
 }
 
 impl Runtime {
+    fn spawn_resolve(&self, id: String, prefetch: bool) -> tokio::task::JoinHandle<()> {
+        let (y, slots, tx) = (self.ytdlp.clone(), self.resolve_slots.clone(), self.tx.clone());
+        tokio::spawn(async move {
+            let _permit = slots.acquire().await;
+            let started = std::time::Instant::now();
+            let result = if prefetch { y.prefetch(&id).await } else { y.resolve(&id).await };
+            let result = result.map_err(|e| e.to_string());
+            let outcome = match &result {
+                Ok(_) => "ok".to_string(),
+                Err(e) => format!("failed: {e}"),
+            };
+            log(&format!("resolve {id}: {outcome} in {:.1}s", started.elapsed().as_secs_f32()));
+            let _ = tx.send(Msg::Resolved { id, result });
+        })
+    }
+
     fn perform(&mut self, effect: Effect) {
         if !matches!(effect, Effect::PollStatus(_) | Effect::FetchThumbnail(_) | Effect::FetchDetails(_)) {
             log(&format!("effect {effect:?}"));
@@ -163,19 +179,10 @@ impl Runtime {
                 });
             }
             Effect::Resolve(id) => {
-                let y = self.ytdlp.clone();
-                let slots = self.resolve_slots.clone();
-                tokio::spawn(async move {
-                    let _permit = slots.acquire().await;
-                    let started = std::time::Instant::now();
-                    let result = y.resolve(&id).await.map_err(|e| e.to_string());
-                    let outcome = match &result {
-                        Ok(_) => "ok".to_string(),
-                        Err(e) => format!("failed: {e}"),
-                    };
-                    log(&format!("resolve {id}: {outcome} in {:.1}s", started.elapsed().as_secs_f32()));
-                    let _ = tx.send(Msg::Resolved { id, result });
-                });
+                self.spawn_resolve(id, false);
+            }
+            Effect::Prefetch(id) => {
+                self.spawn_resolve(id, true);
             }
             Effect::FetchDetails(id) => {
                 tokio::task::spawn_blocking(move || {

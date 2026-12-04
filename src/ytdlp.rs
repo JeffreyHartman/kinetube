@@ -208,8 +208,17 @@ impl YtDlp {
 
     /// Without deno, yt-dlp can't solve YouTube's challenge and every
     /// lookup fails with "Requested format is not available".
-    async fn run(&self, args: &[String]) -> Result<String> {
-        let out = tokio::process::Command::new(&self.bin)
+    async fn run(&self, args: &[String], priority: Priority) -> Result<String> {
+        let mut cmd = match priority {
+            Priority::Normal => tokio::process::Command::new(&self.bin),
+            // nice execs yt-dlp, so kill_on_drop below still reaches it.
+            Priority::Low => {
+                let mut c = tokio::process::Command::new("/usr/bin/nice");
+                c.args(["-n", "10"]).arg(&self.bin);
+                c
+            }
+        };
+        let out = cmd
             .env("PATH", child_path())
             .arg("--cookies-from-browser")
             .arg(&self.browser)
@@ -243,16 +252,33 @@ impl YtDlp {
                 "-I".into(),
                 format!("1:{LIST_LEN}"),
                 feed_target(feed),
-            ])
+            ], Priority::Normal)
             .await?;
         parse_feed(&json)
     }
 
     pub async fn resolve(&self, video_id: &str) -> Result<crate::domain::Resolved> {
+        self.resolve_at(video_id, Priority::Normal).await
+    }
+
+    /// `resolve` at low CPU priority: the UI and any playing Player get the
+    /// CPU first. One lookup is ~7 s of CPU, close to a whole core on the
+    /// target Macs.
+    pub async fn prefetch(&self, video_id: &str) -> Result<crate::domain::Resolved> {
+        self.resolve_at(video_id, Priority::Low).await
+    }
+
+    async fn resolve_at(&self, video_id: &str, priority: Priority) -> Result<crate::domain::Resolved> {
         let url = format!("https://www.youtube.com/watch?v={video_id}");
-        let json = self.run(&["-J".into(), "--no-playlist".into(), url]).await?;
+        let json = self.run(&["-J".into(), "--no-playlist".into(), url], priority).await?;
         parse_resolved(&json, self.max_height)
     }
+}
+
+#[derive(Clone, Copy)]
+enum Priority {
+    Normal,
+    Low,
 }
 
 /// PATH for yt-dlp, with ~/.local/bin added so it finds deno even when kinetube

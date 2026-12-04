@@ -62,6 +62,9 @@ pub enum Effect {
     FetchDetails(String),
     /// Look up Details and Streams for a Video ID.
     Resolve(String),
+    /// A Resolve nobody is waiting for yet. Runs at low CPU priority so it
+    /// never slows the UI or a playing Player.
+    Prefetch(String),
     StartPlayer { player: PlayerId, stream: String, title: String, mode: Mode },
     Load { player: PlayerId, stream: String, title: String, mode: Mode, at: Placement },
     TogglePause(PlayerId),
@@ -765,7 +768,7 @@ impl App {
                 let known = self.resolved.contains_key(&id) || self.failed.contains_key(&id);
                 if !known && self.in_flight.insert(id.clone()) {
                     self.prefetching = Some(id.clone());
-                    fx.push(Effect::Resolve(id));
+                    fx.push(Effect::Prefetch(id));
                 }
             }
         }
