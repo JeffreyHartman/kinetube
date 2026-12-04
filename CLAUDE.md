@@ -16,7 +16,7 @@ An Elm-style loop:
 - `src/watchpage.rs` gets Details from the watch page HTML in under a second, without the 7–15 s yt-dlp lookup.
 - `src/thumbs.rs` downloads thumbnails and picks the terminal image protocol (`thumbs::picker`).
 - `src/player.rs` launches Players and speaks the mpv JSON IPC protocol; see `docs/adr/0001`.
-- `src/ui.rs` draws `App` state with ratatui and never changes it. Thumbnails render through ratatui-image, which detects iTerm2, Kitty or Sixel support and falls back to colored blocks.
+- `src/ui.rs` draws `App` state with ratatui and never changes it. In iTerm2, a thumbnail is the original JPEG, and iTerm2 scales it (`thumbs::Iterm2Image`). Elsewhere thumbnails render through ratatui-image, which detects Kitty or Sixel support and falls back to colored blocks.
 
 Time inside `app.rs` is counted in `Msg::Tick`s (100 ms). Prefetch, Now Playing polling and Stream freshness all count ticks, so tests never sleep.
 
@@ -35,6 +35,7 @@ Time inside `app.rs` is counted in `Msg::Tick`s (100 ms). Prefetch, Now Playing 
 | watch page HTML → Details | `tests/watchpage.rs` | YouTube page layout changes |
 | `App::update` | `tests/app.rs` | every behavior: keys, tabs, Filter/Search, Prefetch, play/Queue/Players, Channels |
 | mpv IPC | `tests/player.rs` | protocol mistakes, checked against a fake mpv on a real Unix socket |
+| iTerm2 thumbnail → escape sequence | `tests/thumbs.rs` | a malformed image sequence, or ratatui drawing over the image |
 
 Screen drawing and the real yt-dlp and Player processes have no automated tests. Examples cover them by hand:
 

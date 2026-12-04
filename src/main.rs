@@ -5,7 +5,7 @@
 use anyhow::Result;
 use crossterm::event::{Event, EventStream, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use futures::StreamExt;
-use image::DynamicImage;
+use kinetube::thumbs::Thumbnail;
 use ratatui_image::picker::Picker;
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -25,7 +25,8 @@ enum PlayerCmd {
 
 struct Runtime {
     tx: mpsc::UnboundedSender<Msg>,
-    thumb_tx: mpsc::UnboundedSender<(String, DynamicImage)>,
+    thumb_tx: mpsc::UnboundedSender<(String, Thumbnail)>,
+    picker: Picker,
     ytdlp: Arc<YtDlp>,
     backend: Arc<Backend>,
     /// yt-dlp lookups are CPU-heavy (~7 s of CPU each on a dual-core Intel laptop).
@@ -59,10 +60,11 @@ async fn run(
     backend: Arc<Backend>,
 ) -> Result<()> {
     let (tx, mut rx) = mpsc::unbounded_channel::<Msg>();
-    let (thumb_tx, mut thumb_rx) = mpsc::unbounded_channel::<(String, DynamicImage)>();
+    let (thumb_tx, mut thumb_rx) = mpsc::unbounded_channel::<(String, Thumbnail)>();
     let mut rt = Runtime {
         tx: tx.clone(),
         thumb_tx,
+        picker: picker.clone(),
         ytdlp,
         backend,
         resolve_slots: Arc::new(Semaphore::new(2)),
@@ -106,8 +108,8 @@ async fn run(
                 Msg::Tick
             }
             Some(m) = rx.recv() => m,
-            Some((id, img)) = thumb_rx.recv() => {
-                view.thumbs.insert(id, picker.new_resize_protocol(img));
+            Some((id, thumb)) = thumb_rx.recv() => {
+                view.thumbs.insert(id, thumb);
                 dirty = true;
                 continue;
             }
@@ -208,11 +210,11 @@ impl Runtime {
                 });
             }
             Effect::FetchThumbnail(id) => {
-                let thumb_tx = self.thumb_tx.clone();
+                let (thumb_tx, picker) = (self.thumb_tx.clone(), self.picker.clone());
                 tokio::task::spawn_blocking(move || {
                     let url = format!("https://i.ytimg.com/vi/{id}/mqdefault.jpg");
-                    if let Ok(img) = kinetube::thumbs::fetch(&id, &url) {
-                        let _ = thumb_tx.send((id, img));
+                    if let Ok(thumb) = kinetube::thumbs::load(&id, &url, &picker) {
+                        let _ = thumb_tx.send((id, thumb));
                     }
                 });
             }
