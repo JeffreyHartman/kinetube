@@ -65,6 +65,8 @@ pub enum Effect {
     /// A Resolve nobody is waiting for yet. Runs at low CPU priority so it
     /// never slows the UI or a playing Player.
     Prefetch(String),
+    /// Stop a Prefetch the cursor has left. Its result never arrives.
+    CancelPrefetch(String),
     StartPlayer { player: PlayerId, stream: String, title: String, mode: Mode },
     Load { player: PlayerId, stream: String, title: String, mode: Mode, at: Placement },
     TogglePause(PlayerId),
@@ -763,6 +765,9 @@ impl App {
                 }
             }
         }
+        if self.rest_ticks >= PREFETCH_REST_TICKS {
+            fx.extend(self.cancel_abandoned_prefetch());
+        }
         if self.rest_ticks >= PREFETCH_REST_TICKS && self.prefetching.is_none() {
             if let Some(id) = self.selected().map(|v| v.id.clone()) {
                 let known = self.resolved.contains_key(&id) || self.failed.contains_key(&id);
@@ -779,6 +784,20 @@ impl App {
             }
         }
         fx
+    }
+
+    /// The cursor has rested on another Video, so the running Prefetch is
+    /// wasted CPU, unless a play is waiting for it.
+    fn cancel_abandoned_prefetch(&mut self) -> Option<Effect> {
+        let id = self.prefetching.as_ref()?;
+        let selected = self.selected().is_some_and(|v| &v.id == id);
+        let waited = self.pending_now.iter().chain(&self.pending_queue).any(|p| &p.video.id == id);
+        if selected || waited {
+            return None;
+        }
+        let id = self.prefetching.take()?;
+        self.in_flight.remove(&id);
+        Some(Effect::CancelPrefetch(id))
     }
 
     fn fresh(&self, id: &str) -> Option<&Resolved> {

@@ -333,13 +333,50 @@ fn scrolling_past_videos_does_not_prefetch_them() {
 }
 
 #[test]
-fn only_one_prefetch_runs_at_a_time() {
+fn a_prefetch_the_cursor_left_is_cancelled_before_the_next_one_starts() {
     let mut app = home_loaded();
     tick(&mut app, PREFETCH_REST); // a1 in flight
     press(&mut app, "j");
-    assert_eq!(resolves(tick(&mut app, PREFETCH_REST)), vec![], "waits for a1");
-    resolve_ok(&mut app, "a1");
-    assert_eq!(resolves(tick(&mut app, 1)), vec![Effect::Prefetch("b2".into())]);
+    assert_eq!(resolves(tick(&mut app, PREFETCH_REST - 1)), vec![], "still scrolling");
+    let fx = tick(&mut app, 1);
+    let lookups: Vec<_> = fx
+        .into_iter()
+        .filter(|e| matches!(e, Effect::CancelPrefetch(_) | Effect::Prefetch(_)))
+        .collect();
+    assert_eq!(lookups, vec![Effect::CancelPrefetch("a1".into()), Effect::Prefetch("b2".into())]);
+    resolve_ok(&mut app, "b2");
+    press(&mut app, "k");
+    assert_eq!(
+        resolves(tick(&mut app, PREFETCH_REST)),
+        vec![Effect::Prefetch("a1".into())],
+        "a1 starts over"
+    );
+}
+
+#[test]
+fn coming_back_to_the_prefetching_video_keeps_its_prefetch() {
+    let mut app = home_loaded();
+    tick(&mut app, PREFETCH_REST);
+    press(&mut app, "j");
+    tick(&mut app, 3);
+    press(&mut app, "k");
+    let fx = tick(&mut app, PREFETCH_REST);
+    assert!(!fx.contains(&Effect::CancelPrefetch("a1".into())));
+    assert_eq!(resolves(fx), vec![]);
+}
+
+#[test]
+fn a_prefetch_that_play_is_waiting_for_is_never_cancelled() {
+    let mut app = home_loaded();
+    tick(&mut app, PREFETCH_REST);
+    key(&mut app, Key::Enter);
+    press(&mut app, "j");
+    let fx = tick(&mut app, PREFETCH_REST);
+    assert!(!fx.contains(&Effect::CancelPrefetch("a1".into())));
+    assert_eq!(
+        resolve_ok(&mut app, "a1"),
+        vec![start(P1, "a1", "Lofi beats to study to", Mode::Watch)]
+    );
 }
 
 #[test]

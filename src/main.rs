@@ -30,6 +30,9 @@ struct Runtime {
     backend: Arc<Backend>,
     /// yt-dlp lookups are CPU-heavy (~7 s of CPU each on a dual-core Intel laptop).
     resolve_slots: Arc<Semaphore>,
+    /// The running Prefetch. Aborting its task drops the yt-dlp child, and
+    /// `kill_on_drop` kills it.
+    prefetch: Option<(String, tokio::task::AbortHandle)>,
     players: HashMap<PlayerId, mpsc::UnboundedSender<PlayerCmd>>,
 }
 
@@ -63,6 +66,7 @@ async fn run(
         ytdlp,
         backend,
         resolve_slots: Arc::new(Semaphore::new(2)),
+        prefetch: None,
         players: HashMap::new(),
     };
     let font = picker.font_size();
@@ -182,7 +186,17 @@ impl Runtime {
                 self.spawn_resolve(id, false);
             }
             Effect::Prefetch(id) => {
-                self.spawn_resolve(id, true);
+                let task = self.spawn_resolve(id.clone(), true);
+                self.prefetch = Some((id, task.abort_handle()));
+            }
+            Effect::CancelPrefetch(id) => {
+                if let Some((running, task)) = self.prefetch.take() {
+                    if running == id {
+                        task.abort();
+                    } else {
+                        self.prefetch = Some((running, task));
+                    }
+                }
             }
             Effect::FetchDetails(id) => {
                 tokio::task::spawn_blocking(move || {
