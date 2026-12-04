@@ -11,8 +11,10 @@ use std::collections::{HashMap, HashSet};
 
 /// The runtime sends `Msg::Tick` this often.
 pub const TICK_MS: u64 = 100;
-/// The cursor must rest this long on a Video before it is Prefetched.
-const PREFETCH_REST_TICKS: u64 = 4;
+/// The cursor must rest this long (1.5 s) on a Video before it is
+/// Prefetched. A lookup costs ~7 s of CPU on the target Macs, so a pause to
+/// read a title must not start one.
+const PREFETCH_REST_TICKS: u64 = 15;
 /// The cursor must rest this long before the Video's Details are fetched.
 /// Shorter than Prefetch: a Details fetch is one cheap page request.
 const DETAILS_REST_TICKS: u64 = 2;
