@@ -14,9 +14,9 @@ An Elm-style loop:
 - `src/main.rs` is the runtime. It performs each `Effect` (spawns yt-dlp, downloads thumbnails, talks to Players) and sends results back as `Msg`s. Each Player has its own task with a command channel, so commands sent while it is starting wait their turn.
 - `src/ytdlp.rs` builds yt-dlp arguments, runs yt-dlp, and parses its JSON. `parse_resolved` chooses the Streams; see `docs/adr/0002`.
 - `src/watchpage.rs` gets Details from the watch page HTML in under a second, without the 7–15 s yt-dlp lookup.
-- `src/thumbs.rs` downloads thumbnails and picks the terminal image protocol (`thumbs::picker`).
+- `src/thumbs.rs` downloads thumbnails, picks the terminal image protocol (`thumbs::picker`), and draws iTerm2 thumbnails (`thumbs::Iterm2Image`).
 - `src/player.rs` launches Players and speaks the mpv JSON IPC protocol; see `docs/adr/0001`.
-- `src/ui.rs` draws `App` state with ratatui and never changes it. Thumbnails render through ratatui-image, which detects iTerm2, Kitty or Sixel support and falls back to colored blocks.
+- `src/ui.rs` draws `App` state with ratatui and never changes it. In iTerm2, a thumbnail is the original JPEG, and iTerm2 scales it (`thumbs::Iterm2Image`). Elsewhere thumbnails render through ratatui-image, which detects Kitty or Sixel support and falls back to colored blocks.
 
 Time inside `app.rs` is counted in `Msg::Tick`s (100 ms). Prefetch, Now Playing polling and Stream freshness all count ticks, so tests never sleep.
 
@@ -35,6 +35,7 @@ Time inside `app.rs` is counted in `Msg::Tick`s (100 ms). Prefetch, Now Playing 
 | watch page HTML → Details | `tests/watchpage.rs` | YouTube page layout changes |
 | `App::update` | `tests/app.rs` | every behavior: keys, tabs, Filter/Search, Prefetch, play/Queue/Players, Channels |
 | mpv IPC | `tests/player.rs` | protocol mistakes, checked against a fake mpv on a real Unix socket |
+| iTerm2 thumbnail → escape sequence | `tests/thumbs.rs` | a malformed image sequence, or ratatui drawing over the image |
 
 Screen drawing and the real yt-dlp and Player processes have no automated tests. Examples cover them by hand:
 
@@ -45,7 +46,7 @@ Screen drawing and the real yt-dlp and Player processes have no automated tests.
 
 ## Debugging
 
-Read `~/.cache/kinetube/kinetube.log` first. Every run truncates it and then logs each Effect except polls and thumbnails, plus every lookup's time and error and every Player command that failed. To see the TUI, open it in a new iTerm window with AppleScript (`create window with default profile command ...`) and capture that window with `screencapture -l<window id>`. Send keys to that window's id only, never to the frontmost window.
+Read `~/.cache/kinetube/kinetube.log` first. Every run truncates it and then logs each Effect except polls and thumbnails, plus every lookup's time and error, every Player command that failed, and every draw slower than 50 ms. To see the TUI, open it in a new iTerm window with AppleScript (`create window with default profile command ...`) and capture that window with `screencapture -l<window id>`. Send keys to that window's id only, never to the frontmost window.
 
 A kinetube started outside a login shell has a minimal PATH. `ytdlp.rs` adds `~/.local/bin` to yt-dlp's PATH, because without deno every lookup fails with "Requested format is not available".
 

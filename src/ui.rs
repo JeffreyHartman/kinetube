@@ -11,7 +11,7 @@ use ratatui::widgets::{
     Block, BorderType, Borders, Cell, Clear, Paragraph, Row, Table, TableState, Wrap,
 };
 use ratatui_image::{FilterType, Resize, StatefulImage};
-use ratatui_image::protocol::StatefulProtocol;
+use crate::thumbs::Thumbnail;
 use std::collections::HashMap;
 
 const ACCENT: Color = Color::Red;
@@ -21,7 +21,7 @@ const SPINNER: [&str; 4] = ["◐", "◓", "◑", "◒"];
 /// Things the UI owns that the app core does not: decoded thumbnails and an
 /// animation counter.
 pub struct View {
-    pub thumbs: HashMap<String, StatefulProtocol>,
+    pub thumbs: HashMap<String, Thumbnail>,
     pub frame: u64,
     /// Terminal cell height divided by width, from the image picker's font
     /// size. Sizes the thumbnail area so a 16:9 image fills its width.
@@ -185,7 +185,8 @@ fn draw_preview(f: &mut Frame, area: Rect, app: &App, view: &mut View) {
     let [img_area, text_area] =
         Layout::vertical([Constraint::Length(img_h), Constraint::Min(1)]).areas(inner);
     match view.thumbs.get_mut(&v.id) {
-        Some(proto) => f.render_stateful_widget(
+        Some(Thumbnail::Iterm2(img)) => f.render_widget(&*img, img_area),
+        Some(Thumbnail::Scaled(proto)) => f.render_stateful_widget(
             // Scale, not the default Fit: Fit never enlarges, and YouTube's
             // thumbnails are smaller than the area on most screens.
             StatefulImage::default().resize(Resize::Scale(Some(FilterType::Triangle))),

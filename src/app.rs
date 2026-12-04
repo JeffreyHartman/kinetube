@@ -11,8 +11,10 @@ use std::collections::{HashMap, HashSet};
 
 /// The runtime sends `Msg::Tick` this often.
 pub const TICK_MS: u64 = 100;
-/// The cursor must rest this long on a Video before it is Prefetched.
-const PREFETCH_REST_TICKS: u64 = 4;
+/// The cursor must rest this long (1.5 s) on a Video before it is
+/// Prefetched. A lookup costs ~7 s of CPU on the target Macs, so a pause to
+/// read a title must not start one.
+const PREFETCH_REST_TICKS: u64 = 15;
 /// The cursor must rest this long before the Video's Details are fetched.
 /// Shorter than Prefetch: a Details fetch is one cheap page request.
 const DETAILS_REST_TICKS: u64 = 2;
@@ -60,6 +62,12 @@ pub enum Effect {
     FetchDetails(String),
     /// Look up Details and Streams for a Video ID.
     Resolve(String),
+    /// A Resolve nobody is waiting for yet. Runs at low CPU priority so it
+    /// never slows the UI or a playing Player.
+    Prefetch(String),
+    /// Stop a Prefetch the cursor has left. A result already on its way
+    /// may still arrive; it is kept like any other.
+    CancelPrefetch(String),
     StartPlayer { player: PlayerId, stream: String, title: String, mode: Mode },
     Load { player: PlayerId, stream: String, title: String, mode: Mode, at: Placement },
     TogglePause(PlayerId),
@@ -758,12 +766,15 @@ impl App {
                 }
             }
         }
-        if self.rest_ticks >= PREFETCH_REST_TICKS && self.prefetching.is_none() {
-            if let Some(id) = self.selected().map(|v| v.id.clone()) {
-                let known = self.resolved.contains_key(&id) || self.failed.contains_key(&id);
-                if !known && self.in_flight.insert(id.clone()) {
-                    self.prefetching = Some(id.clone());
-                    fx.push(Effect::Resolve(id));
+        if self.rest_ticks >= PREFETCH_REST_TICKS {
+            fx.extend(self.cancel_abandoned_prefetch());
+            if self.prefetching.is_none() {
+                if let Some(id) = self.selected().map(|v| v.id.clone()) {
+                    let known = self.resolved.contains_key(&id) || self.failed.contains_key(&id);
+                    if !known && self.in_flight.insert(id.clone()) {
+                        self.prefetching = Some(id.clone());
+                        fx.push(Effect::Prefetch(id));
+                    }
                 }
             }
         }
@@ -774,6 +785,24 @@ impl App {
             }
         }
         fx
+    }
+
+    /// The cursor has rested on another Video, so the running Prefetch is
+    /// wasted CPU, unless a play is waiting for it. No Video under the
+    /// cursor (the Queue tab, a Filter with no matches) is not a new choice.
+    fn cancel_abandoned_prefetch(&mut self) -> Option<Effect> {
+        let id = self.prefetching.as_ref()?;
+        let elsewhere = self.selected().is_some_and(|v| &v.id != id);
+        if !elsewhere || self.play_waits_for(id) {
+            return None;
+        }
+        let id = self.prefetching.take()?;
+        self.in_flight.remove(&id);
+        Some(Effect::CancelPrefetch(id))
+    }
+
+    fn play_waits_for(&self, id: &str) -> bool {
+        self.pending_now.iter().chain(&self.pending_queue).any(|p| p.video.id == id)
     }
 
     fn fresh(&self, id: &str) -> Option<&Resolved> {
@@ -815,7 +844,7 @@ impl App {
                 self.resolved.insert(id.clone(), (r, self.ticks));
             }
             Err(e) => {
-                let waited = self.pending_now.iter().chain(&self.pending_queue).any(|p| p.video.id == id);
+                let waited = self.play_waits_for(&id);
                 if waited {
                     self.message = Some(format!("Could not play: {e}"));
                 }

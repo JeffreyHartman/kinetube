@@ -258,6 +258,9 @@ fn resolved(id: &str) -> Resolved {
     }
 }
 
+/// The cursor rests this many Ticks (1.5 s) before a Prefetch starts.
+const PREFETCH_REST: usize = 15;
+
 fn tick(app: &mut App, n: usize) -> Vec<Effect> {
     let mut out = vec![];
     for _ in 0..n {
@@ -266,9 +269,9 @@ fn tick(app: &mut App, n: usize) -> Vec<Effect> {
     out
 }
 
-/// Only the Stream lookups among `fx`.
+/// Only the Stream lookups among `fx`, Prefetches included.
 fn resolves(fx: Vec<Effect>) -> Vec<Effect> {
-    fx.into_iter().filter(|e| matches!(e, Effect::Resolve(_))).collect()
+    fx.into_iter().filter(|e| matches!(e, Effect::Resolve(_) | Effect::Prefetch(_))).collect()
 }
 
 fn resolve_ok(app: &mut App, id: &str) -> Vec<Effect> {
@@ -312,8 +315,8 @@ fn playing_a1() -> App {
 #[test]
 fn prefetch_starts_once_the_cursor_rests() {
     let mut app = home_loaded();
-    assert_eq!(resolves(tick(&mut app, 3)), vec![]);
-    assert_eq!(resolves(tick(&mut app, 1)), vec![Effect::Resolve("a1".into())]);
+    assert_eq!(resolves(tick(&mut app, PREFETCH_REST - 1)), vec![], "still scrolling");
+    assert_eq!(resolves(tick(&mut app, 1)), vec![Effect::Prefetch("a1".into())]);
     assert_eq!(app.details("a1"), DetailsState::Loading);
     assert_eq!(resolves(tick(&mut app, 10)), vec![], "one request per Video");
 }
@@ -321,22 +324,71 @@ fn prefetch_starts_once_the_cursor_rests() {
 #[test]
 fn scrolling_past_videos_does_not_prefetch_them() {
     let mut app = home_loaded();
-    tick(&mut app, 2);
+    tick(&mut app, PREFETCH_REST - 1);
     press(&mut app, "j");
-    tick(&mut app, 2);
+    tick(&mut app, PREFETCH_REST - 1);
     press(&mut app, "j");
-    let fx = tick(&mut app, 4);
-    assert_eq!(resolves(fx), vec![Effect::Resolve("c3".into())]);
+    let fx = tick(&mut app, PREFETCH_REST);
+    assert_eq!(resolves(fx), vec![Effect::Prefetch("c3".into())]);
 }
 
 #[test]
-fn only_one_prefetch_runs_at_a_time() {
+fn a_prefetch_the_cursor_left_is_cancelled_before_the_next_one_starts() {
     let mut app = home_loaded();
-    tick(&mut app, 4); // a1 in flight
+    tick(&mut app, PREFETCH_REST); // a1 in flight
     press(&mut app, "j");
-    assert_eq!(resolves(tick(&mut app, 10)), vec![], "waits for a1");
-    resolve_ok(&mut app, "a1");
-    assert_eq!(resolves(tick(&mut app, 1)), vec![Effect::Resolve("b2".into())]);
+    assert_eq!(resolves(tick(&mut app, PREFETCH_REST - 1)), vec![], "still scrolling");
+    let fx = tick(&mut app, 1);
+    let lookups: Vec<_> = fx
+        .into_iter()
+        .filter(|e| matches!(e, Effect::CancelPrefetch(_) | Effect::Prefetch(_)))
+        .collect();
+    assert_eq!(lookups, vec![Effect::CancelPrefetch("a1".into()), Effect::Prefetch("b2".into())]);
+    resolve_ok(&mut app, "b2");
+    press(&mut app, "k");
+    assert_eq!(
+        resolves(tick(&mut app, PREFETCH_REST)),
+        vec![Effect::Prefetch("a1".into())],
+        "a1 starts over"
+    );
+}
+
+#[test]
+fn coming_back_to_the_prefetching_video_keeps_its_prefetch() {
+    let mut app = home_loaded();
+    tick(&mut app, PREFETCH_REST);
+    press(&mut app, "j");
+    tick(&mut app, 3);
+    press(&mut app, "k");
+    let fx = tick(&mut app, PREFETCH_REST);
+    assert!(!fx.contains(&Effect::CancelPrefetch("a1".into())));
+    assert_eq!(resolves(fx), vec![]);
+}
+
+#[test]
+fn looking_at_the_queue_tab_keeps_the_prefetch() {
+    let mut app = home_loaded();
+    tick(&mut app, PREFETCH_REST);
+    press(&mut app, "5");
+    let fx = tick(&mut app, PREFETCH_REST);
+    assert!(!fx.contains(&Effect::CancelPrefetch("a1".into())), "no other Video was chosen");
+    press(&mut app, "1");
+    assert_eq!(resolves(tick(&mut app, PREFETCH_REST)), vec![], "a1 is still in flight");
+}
+
+#[test]
+fn a_prefetch_that_play_is_waiting_for_is_never_cancelled() {
+    let mut app = home_loaded();
+    tick(&mut app, PREFETCH_REST);
+    key(&mut app, Key::Enter);
+    press(&mut app, "j");
+    let fx = tick(&mut app, PREFETCH_REST);
+    assert!(!fx.contains(&Effect::CancelPrefetch("a1".into())));
+    assert_eq!(resolves(fx), vec![], "b2 waits: only one Prefetch at a time");
+    assert_eq!(
+        resolve_ok(&mut app, "a1"),
+        vec![start(P1, "a1", "Lofi beats to study to", Mode::Watch)]
+    );
 }
 
 #[test]
@@ -373,7 +425,7 @@ fn enter_before_the_stream_is_known_plays_when_it_arrives() {
 #[test]
 fn enter_during_a_prefetch_waits_for_it_instead_of_asking_twice() {
     let mut app = home_loaded();
-    tick(&mut app, 4);
+    tick(&mut app, PREFETCH_REST);
     assert_eq!(key(&mut app, Key::Enter), vec![]);
     assert_eq!(
         resolve_ok(&mut app, "a1"),
@@ -716,7 +768,7 @@ fn fetched_details_show_before_the_stream_is_known() {
 #[test]
 fn if_the_page_fetch_fails_details_still_come_from_the_stream_lookup() {
     let mut app = home_loaded();
-    tick(&mut app, 4);
+    tick(&mut app, PREFETCH_REST);
     app.update(Msg::DetailsLoaded { id: "a1".into(), result: Err("blocked".into()) });
     assert_eq!(app.details("a1"), DetailsState::Loading, "stream lookup still running");
     resolve_ok(&mut app, "a1");

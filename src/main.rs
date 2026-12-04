@@ -5,11 +5,12 @@
 use anyhow::Result;
 use crossterm::event::{Event, EventStream, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use futures::StreamExt;
-use image::DynamicImage;
+use kinetube::thumbs::Thumbnail;
 use ratatui_image::picker::Picker;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::task::Poll;
 use std::time::Duration;
 use tokio::sync::{Semaphore, mpsc};
 use kinetube::app::{App, Effect, Key, Msg, PlayerId, TICK_MS};
@@ -25,11 +26,15 @@ enum PlayerCmd {
 
 struct Runtime {
     tx: mpsc::UnboundedSender<Msg>,
-    thumb_tx: mpsc::UnboundedSender<(String, DynamicImage)>,
+    thumb_tx: mpsc::UnboundedSender<(String, Thumbnail)>,
+    picker: Picker,
     ytdlp: Arc<YtDlp>,
     backend: Arc<Backend>,
     /// yt-dlp lookups are CPU-heavy (~7 s of CPU each on a dual-core Intel laptop).
     resolve_slots: Arc<Semaphore>,
+    /// The running Prefetch. Aborting its task drops the yt-dlp child, and
+    /// `kill_on_drop` kills it.
+    prefetch: Option<(String, tokio::task::AbortHandle)>,
     players: HashMap<PlayerId, mpsc::UnboundedSender<PlayerCmd>>,
 }
 
@@ -49,6 +54,9 @@ async fn main() -> Result<()> {
     result
 }
 
+/// A draw this slow holds up keys enough to notice, so it goes in the log.
+const SLOW_DRAW: Duration = Duration::from_millis(50);
+
 async fn run(
     terminal: &mut ratatui::DefaultTerminal,
     picker: Picker,
@@ -56,13 +64,15 @@ async fn run(
     backend: Arc<Backend>,
 ) -> Result<()> {
     let (tx, mut rx) = mpsc::unbounded_channel::<Msg>();
-    let (thumb_tx, mut thumb_rx) = mpsc::unbounded_channel::<(String, DynamicImage)>();
+    let (thumb_tx, mut thumb_rx) = mpsc::unbounded_channel::<(String, Thumbnail)>();
     let mut rt = Runtime {
         tx: tx.clone(),
         thumb_tx,
+        picker: picker.clone(),
         ytdlp,
         backend,
         resolve_slots: Arc::new(Semaphore::new(2)),
+        prefetch: None,
         players: HashMap::new(),
     };
     let font = picker.font_size();
@@ -82,42 +92,82 @@ async fn run(
     let mut dirty = true;
     loop {
         if dirty {
+            let started = std::time::Instant::now();
             terminal.draw(|f| ui::draw(f, &app, &mut view))?;
+            let took = started.elapsed();
+            if took >= SLOW_DRAW {
+                log(&format!("slow draw: {} ms", took.as_millis()));
+            }
             dirty = false;
         }
-        let msg = tokio::select! {
-            Some(Ok(ev)) = keys.next() => match ev {
-                Event::Key(k) if k.kind != KeyEventKind::Release => {
-                    if k.code == KeyCode::Char('c') && k.modifiers.contains(KeyModifiers::CONTROL) {
-                        break;
-                    }
-                    match map_key(k) { Some(key) => Msg::Key(key), None => continue }
-                }
-                Event::Resize(..) => { dirty = true; continue }
-                _ => continue,
-            },
+        let first = tokio::select! {
+            Some(Ok(ev)) = keys.next() => Input::from(ev),
             _ = ticker.tick() => {
                 view.frame += 1;
                 dirty |= view.frame % 5 == 0;
-                Msg::Tick
+                Input::Msg(Msg::Tick)
             }
-            Some(m) = rx.recv() => m,
-            Some((id, img)) = thumb_rx.recv() => {
-                view.thumbs.insert(id, picker.new_resize_protocol(img));
-                dirty = true;
-                continue;
-            }
+            Some(m) = rx.recv() => Input::Msg(m),
+            Some(t) = thumb_rx.recv() => Input::Thumbnail(t),
         };
-        dirty |= msg != Msg::Tick;
-        for e in app.update(msg) {
-            rt.perform(e);
+        // Take everything else already waiting before the next draw. Held
+        // arrow keys then cost one draw per batch, not one per key.
+        let mut inputs = vec![first];
+        // poll!, not now_or_never: crossterm keeps the first waker it is
+        // given until a key arrives, and now_or_never's waker wakes nothing.
+        // Keys would then wait for the next Tick.
+        while let Poll::Ready(Some(Ok(ev))) = futures::poll!(keys.next()) {
+            inputs.push(Input::from(ev));
         }
-        if app.should_quit() {
-            break;
+        inputs.extend(std::iter::from_fn(|| rx.try_recv().ok()).map(Input::Msg));
+        inputs.extend(std::iter::from_fn(|| thumb_rx.try_recv().ok()).map(Input::Thumbnail));
+        for input in inputs {
+            match input {
+                Input::Msg(msg) => {
+                    dirty |= msg != Msg::Tick;
+                    for e in app.update(msg) {
+                        rt.perform(e);
+                    }
+                    if app.should_quit() {
+                        return Ok(());
+                    }
+                }
+                Input::Thumbnail((id, thumb)) => {
+                    view.thumbs.insert(id, thumb);
+                    dirty = true;
+                }
+                Input::Redraw => dirty = true,
+                Input::Quit => return Ok(()),
+                Input::Ignore => {}
+            }
         }
     }
-    Ok(())
 }
+
+/// One thing that happened, in the order the loop handles them.
+enum Input {
+    Msg(Msg),
+    Thumbnail((String, Thumbnail)),
+    Redraw,
+    Quit,
+    Ignore,
+}
+
+impl From<Event> for Input {
+    fn from(ev: Event) -> Self {
+        match ev {
+            Event::Key(k) if k.kind != KeyEventKind::Release => {
+                if k.code == KeyCode::Char('c') && k.modifiers.contains(KeyModifiers::CONTROL) {
+                    return Input::Quit;
+                }
+                map_key(k).map_or(Input::Ignore, |key| Input::Msg(Msg::Key(key)))
+            }
+            Event::Resize(..) => Input::Redraw,
+            _ => Input::Ignore,
+        }
+    }
+}
+
 
 fn map_key(k: KeyEvent) -> Option<Key> {
     Some(match k.code {
@@ -144,6 +194,22 @@ fn socket_path(player: PlayerId) -> PathBuf {
 }
 
 impl Runtime {
+    fn spawn_resolve(&self, id: String, prefetch: bool) -> tokio::task::JoinHandle<()> {
+        let (y, slots, tx) = (self.ytdlp.clone(), self.resolve_slots.clone(), self.tx.clone());
+        tokio::spawn(async move {
+            let _permit = slots.acquire().await;
+            let started = std::time::Instant::now();
+            let result = if prefetch { y.prefetch(&id).await } else { y.resolve(&id).await };
+            let result = result.map_err(|e| e.to_string());
+            let outcome = match &result {
+                Ok(_) => "ok".to_string(),
+                Err(e) => format!("failed: {e}"),
+            };
+            log(&format!("resolve {id}: {outcome} in {:.1}s", started.elapsed().as_secs_f32()));
+            let _ = tx.send(Msg::Resolved { id, result });
+        })
+    }
+
     fn perform(&mut self, effect: Effect) {
         if !matches!(effect, Effect::PollStatus(_) | Effect::FetchThumbnail(_) | Effect::FetchDetails(_)) {
             log(&format!("effect {effect:?}"));
@@ -163,19 +229,20 @@ impl Runtime {
                 });
             }
             Effect::Resolve(id) => {
-                let y = self.ytdlp.clone();
-                let slots = self.resolve_slots.clone();
-                tokio::spawn(async move {
-                    let _permit = slots.acquire().await;
-                    let started = std::time::Instant::now();
-                    let result = y.resolve(&id).await.map_err(|e| e.to_string());
-                    let outcome = match &result {
-                        Ok(_) => "ok".to_string(),
-                        Err(e) => format!("failed: {e}"),
-                    };
-                    log(&format!("resolve {id}: {outcome} in {:.1}s", started.elapsed().as_secs_f32()));
-                    let _ = tx.send(Msg::Resolved { id, result });
-                });
+                self.spawn_resolve(id, false);
+            }
+            Effect::Prefetch(id) => {
+                let task = self.spawn_resolve(id.clone(), true);
+                self.prefetch = Some((id, task.abort_handle()));
+            }
+            Effect::CancelPrefetch(id) => {
+                if let Some((running, task)) = self.prefetch.take() {
+                    if running == id {
+                        task.abort();
+                    } else {
+                        self.prefetch = Some((running, task));
+                    }
+                }
             }
             Effect::FetchDetails(id) => {
                 tokio::task::spawn_blocking(move || {
@@ -187,11 +254,11 @@ impl Runtime {
                 });
             }
             Effect::FetchThumbnail(id) => {
-                let thumb_tx = self.thumb_tx.clone();
+                let (thumb_tx, picker) = (self.thumb_tx.clone(), self.picker.clone());
                 tokio::task::spawn_blocking(move || {
                     let url = format!("https://i.ytimg.com/vi/{id}/mqdefault.jpg");
-                    if let Ok(img) = kinetube::thumbs::fetch(&id, &url) {
-                        let _ = thumb_tx.send((id, img));
+                    if let Ok(thumb) = kinetube::thumbs::load(&id, &url, &picker) {
+                        let _ = thumb_tx.send((id, thumb));
                     }
                 });
             }
