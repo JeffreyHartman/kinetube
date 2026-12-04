@@ -53,3 +53,7 @@ kinetube writes `~/.cache/kinetube/kinetube.log` on every run. It records each l
 - Descriptions and stats load in about a second, from the watch page.
 - Account Feeds (Home, Subscriptions) can take 20–30 seconds to load, because yt-dlp fetches several pages.
 - Queue entries hold Stream URLs that expire after about 6 hours.
+
+## License
+
+MIT. See `LICENSE`.
