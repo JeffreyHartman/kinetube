@@ -53,6 +53,9 @@ async fn main() -> Result<()> {
     result
 }
 
+/// A draw this slow holds up keys enough to notice, so it goes in the log.
+const SLOW_DRAW: Duration = Duration::from_millis(50);
+
 async fn run(
     terminal: &mut ratatui::DefaultTerminal,
     picker: Picker,
@@ -88,7 +91,12 @@ async fn run(
     let mut dirty = true;
     loop {
         if dirty {
+            let started = std::time::Instant::now();
             terminal.draw(|f| ui::draw(f, &app, &mut view))?;
+            let took = started.elapsed();
+            if took >= SLOW_DRAW {
+                log(&format!("slow draw: {} ms", took.as_millis()));
+            }
             dirty = false;
         }
         let msg = tokio::select! {

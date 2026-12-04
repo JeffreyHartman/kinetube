@@ -46,7 +46,7 @@ Screen drawing and the real yt-dlp and Player processes have no automated tests.
 
 ## Debugging
 
-Read `~/.cache/kinetube/kinetube.log` first. Every run truncates it and then logs each Effect except polls and thumbnails, plus every lookup's time and error and every Player command that failed. To see the TUI, open it in a new iTerm window with AppleScript (`create window with default profile command ...`) and capture that window with `screencapture -l<window id>`. Send keys to that window's id only, never to the frontmost window.
+Read `~/.cache/kinetube/kinetube.log` first. Every run truncates it and then logs each Effect except polls and thumbnails, plus every lookup's time and error, every Player command that failed, and every draw slower than 50 ms. To see the TUI, open it in a new iTerm window with AppleScript (`create window with default profile command ...`) and capture that window with `screencapture -l<window id>`. Send keys to that window's id only, never to the frontmost window.
 
 A kinetube started outside a login shell has a minimal PATH. `ytdlp.rs` adds `~/.local/bin` to yt-dlp's PATH, because without deno every lookup fails with "Requested format is not available".
 
