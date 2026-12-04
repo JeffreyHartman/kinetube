@@ -315,7 +315,7 @@ fn playing_a1() -> App {
 #[test]
 fn prefetch_starts_once_the_cursor_rests() {
     let mut app = home_loaded();
-    assert_eq!(resolves(tick(&mut app, 14)), vec![], "1.4 s is still scrolling");
+    assert_eq!(resolves(tick(&mut app, PREFETCH_REST - 1)), vec![], "still scrolling");
     assert_eq!(resolves(tick(&mut app, 1)), vec![Effect::Prefetch("a1".into())]);
     assert_eq!(app.details("a1"), DetailsState::Loading);
     assert_eq!(resolves(tick(&mut app, 10)), vec![], "one request per Video");
@@ -366,6 +366,17 @@ fn coming_back_to_the_prefetching_video_keeps_its_prefetch() {
 }
 
 #[test]
+fn looking_at_the_queue_tab_keeps_the_prefetch() {
+    let mut app = home_loaded();
+    tick(&mut app, PREFETCH_REST);
+    press(&mut app, "5");
+    let fx = tick(&mut app, PREFETCH_REST);
+    assert!(!fx.contains(&Effect::CancelPrefetch("a1".into())), "no other Video was chosen");
+    press(&mut app, "1");
+    assert_eq!(resolves(tick(&mut app, PREFETCH_REST)), vec![], "a1 is still in flight");
+}
+
+#[test]
 fn a_prefetch_that_play_is_waiting_for_is_never_cancelled() {
     let mut app = home_loaded();
     tick(&mut app, PREFETCH_REST);
@@ -373,6 +384,7 @@ fn a_prefetch_that_play_is_waiting_for_is_never_cancelled() {
     press(&mut app, "j");
     let fx = tick(&mut app, PREFETCH_REST);
     assert!(!fx.contains(&Effect::CancelPrefetch("a1".into())));
+    assert_eq!(resolves(fx), vec![], "b2 waits: only one Prefetch at a time");
     assert_eq!(
         resolve_ok(&mut app, "a1"),
         vec![start(P1, "a1", "Lofi beats to study to", Mode::Watch)]
