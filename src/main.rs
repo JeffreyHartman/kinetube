@@ -4,7 +4,7 @@
 
 use anyhow::Result;
 use crossterm::event::{Event, EventStream, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
-use futures::StreamExt;
+use futures::{FutureExt, StreamExt};
 use kinetube::thumbs::Thumbnail;
 use ratatui_image::picker::Picker;
 use std::collections::HashMap;
@@ -99,39 +99,71 @@ async fn run(
             }
             dirty = false;
         }
-        let msg = tokio::select! {
-            Some(Ok(ev)) = keys.next() => match ev {
-                Event::Key(k) if k.kind != KeyEventKind::Release => {
-                    if k.code == KeyCode::Char('c') && k.modifiers.contains(KeyModifiers::CONTROL) {
-                        break;
-                    }
-                    match map_key(k) { Some(key) => Msg::Key(key), None => continue }
-                }
-                Event::Resize(..) => { dirty = true; continue }
-                _ => continue,
-            },
+        let first = tokio::select! {
+            Some(Ok(ev)) = keys.next() => Input::from(ev),
             _ = ticker.tick() => {
                 view.frame += 1;
                 dirty |= view.frame % 5 == 0;
-                Msg::Tick
+                Input::Msg(Msg::Tick)
             }
-            Some(m) = rx.recv() => m,
-            Some((id, thumb)) = thumb_rx.recv() => {
-                view.thumbs.insert(id, thumb);
-                dirty = true;
-                continue;
-            }
+            Some(m) = rx.recv() => Input::Msg(m),
+            Some(t) = thumb_rx.recv() => Input::Thumbnail(t),
         };
-        dirty |= msg != Msg::Tick;
-        for e in app.update(msg) {
-            rt.perform(e);
+        // Take everything else already waiting before the next draw. Held
+        // arrow keys then cost one draw per batch, not one per key.
+        let mut inputs = vec![first];
+        while let Some(Some(Ok(ev))) = keys.next().now_or_never() {
+            inputs.push(Input::from(ev));
         }
-        if app.should_quit() {
-            break;
+        inputs.extend(std::iter::from_fn(|| rx.try_recv().ok()).map(Input::Msg));
+        inputs.extend(std::iter::from_fn(|| thumb_rx.try_recv().ok()).map(Input::Thumbnail));
+        for input in inputs {
+            match input {
+                Input::Msg(msg) => {
+                    dirty |= msg != Msg::Tick;
+                    for e in app.update(msg) {
+                        rt.perform(e);
+                    }
+                    if app.should_quit() {
+                        return Ok(());
+                    }
+                }
+                Input::Thumbnail((id, thumb)) => {
+                    view.thumbs.insert(id, thumb);
+                    dirty = true;
+                }
+                Input::Redraw => dirty = true,
+                Input::Quit => return Ok(()),
+                Input::Ignore => {}
+            }
         }
     }
-    Ok(())
 }
+
+/// One thing that happened, in the order the loop handles them.
+enum Input {
+    Msg(Msg),
+    Thumbnail((String, Thumbnail)),
+    Redraw,
+    Quit,
+    Ignore,
+}
+
+impl From<Event> for Input {
+    fn from(ev: Event) -> Self {
+        match ev {
+            Event::Key(k) if k.kind != KeyEventKind::Release => {
+                if k.code == KeyCode::Char('c') && k.modifiers.contains(KeyModifiers::CONTROL) {
+                    return Input::Quit;
+                }
+                map_key(k).map_or(Input::Ignore, |key| Input::Msg(Msg::Key(key)))
+            }
+            Event::Resize(..) => Input::Redraw,
+            _ => Input::Ignore,
+        }
+    }
+}
+
 
 fn map_key(k: KeyEvent) -> Option<Key> {
     Some(match k.code {
