@@ -232,6 +232,9 @@ pub fn draw(f: &mut Frame, app: &App, view: &mut View) {
     if app.input_mode() == InputMode::Quality {
         draw_quality(f, app, th);
     }
+    if app.input_mode() == InputMode::Tvs {
+        draw_tvs(f, app, th);
+    }
     if app.help_open() {
         draw_help(f, th);
     }
@@ -256,7 +259,46 @@ fn draw_quality(f: &mut Frame, app: &App, th: &Palette) {
             if here { line.style(Style::new().bg(th.select_bg).bold()) } else { line }
         })
         .collect();
-    let w = 44.min(f.area().width.saturating_sub(4));
+    draw_picker(f, th, 44, " Quality · Enter pick · Esc close ", lines);
+}
+
+/// The TV list: the Rokus a scan found, the TV that plays now marked, and
+/// Rokus without the kinetube app greyed out.
+fn draw_tvs(f: &mut Frame, app: &App, th: &Palette) {
+    let title = " TVs · Enter pick · Esc close ";
+    let Some(found) = app.tv_list() else {
+        let lines = vec![Line::from(Span::styled("  Looking for Rokus…", th.dim()))];
+        return draw_picker(f, th, 52, title, lines);
+    };
+    if found.is_empty() {
+        let lines = vec![Line::from(Span::styled("  No Roku answered", th.dim()))];
+        return draw_picker(f, th, 52, title, lines);
+    }
+    let now = app.tv().map(|tv| &tv.serial);
+    let lines: Vec<Line> = found
+        .iter()
+        .enumerate()
+        .map(|(i, t)| {
+            let here = i == app.tv_cursor();
+            let cursor = if here { th.cursor.to_string() } else { " ".repeat(th.cursor.chars().count()) };
+            let mark = if Some(&t.tv.serial) == now { "●" } else { " " };
+            let line = if t.has_app {
+                Line::from(format!("{cursor}{mark} {}", t.name))
+            } else {
+                Line::from(vec![
+                    Span::raw(format!("{cursor}{mark} ")),
+                    Span::styled(format!("{}  developer mode off", t.name), th.dim()),
+                ])
+            };
+            if here { line.style(Style::new().bg(th.select_bg).bold()) } else { line }
+        })
+        .collect();
+    draw_picker(f, th, 52, title, lines);
+}
+
+/// A small box of `lines` in the middle of the screen, over everything.
+fn draw_picker(f: &mut Frame, th: &Palette, width: u16, title: &str, lines: Vec<Line>) {
+    let w = width.min(f.area().width.saturating_sub(4));
     let h = (lines.len() as u16 + 2).min(f.area().height.saturating_sub(2));
     let area = Rect {
         x: (f.area().width.saturating_sub(w)) / 2,
@@ -266,9 +308,7 @@ fn draw_quality(f: &mut Frame, app: &App, th: &Palette) {
     };
     f.render_widget(Clear, area);
     f.render_widget(
-        Paragraph::new(lines)
-            .style(th.base())
-            .block(th.block(" Quality · Enter pick · Esc close ").add_modifier(Modifier::BOLD)),
+        Paragraph::new(lines).style(th.base()).block(th.block(title).add_modifier(Modifier::BOLD)),
         area,
     );
 }
@@ -654,7 +694,7 @@ fn draw_help(f: &mut Frame, th: &Palette) {
         ("Play", "Enter · l listen (audio only)"),
         ("Queue", "a add · A add in Listen · 5 Queue tab (Enter start here · d remove · C clear)"),
         ("New player", "P play in another window · p switch Active Player"),
-        ("TV", "t play on the Roku TV (Watch only)"),
+        ("TV", "t play on the Roku TV (Watch only) · t again: switch TV"),
         ("Player", "Space pause · n next · ← → seek 10s"),
         ("Channel", "c open the selected Video's Channel"),
         ("Links", "o open in browser · y copy link"),

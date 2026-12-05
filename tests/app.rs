@@ -1561,3 +1561,114 @@ fn a_saved_tv_that_does_not_answer_is_scanned_for_once() {
     assert_eq!(fx, vec![Effect::SaveTv(moved), start]);
     assert_eq!(app.update(Msg::PlayerStarted { player: P2, result: Err("the TV did not answer".into()) }), vec![], "no second scan");
 }
+
+// ---- switching between TVs ----------------------------------------------------
+
+fn bedroom() -> Tv {
+    Tv { address: "192.168.1.180:8060".into(), serial: "X0BEDROOM".into() }
+}
+
+/// The TV Player plays a1 on the Living Room TV.
+fn tv_playing() -> App {
+    let mut app = with_tv();
+    press(&mut app, "t");
+    app.update(Msg::PlayerStarted { player: P1, result: Ok(()) });
+    app
+}
+
+#[test]
+fn t_with_a_tv_player_running_opens_the_tv_list_and_scans() {
+    let mut app = tv_playing();
+    assert_eq!(press(&mut app, "t"), vec![Effect::FindTvs]);
+    assert_eq!(app.input_mode(), InputMode::Tvs);
+    assert_eq!(app.tv_list(), None, "still scanning");
+}
+
+fn three_rokus() -> Vec<FoundTv> {
+    vec![express(), found(living_room(), "Living Room", true), found(bedroom(), "Bedroom", true)]
+}
+
+#[test]
+fn the_scan_fills_the_tv_list_with_the_cursor_on_the_current_tv() {
+    let mut app = tv_playing();
+    press(&mut app, "t");
+    assert_eq!(app.update(Msg::TvsFound(three_rokus())), vec![]);
+    assert_eq!(app.tv_list(), Some(&three_rokus()[..]));
+    assert_eq!(app.tv_cursor(), 1, "the Living Room TV plays now");
+    assert_eq!(app.input_mode(), InputMode::Tvs);
+}
+
+#[test]
+fn esc_closes_the_tv_list_and_changes_nothing() {
+    let mut app = tv_playing();
+    press(&mut app, "t");
+    app.update(Msg::TvsFound(three_rokus()));
+    press(&mut app, "j");
+    assert_eq!(key(&mut app, Key::Esc), vec![]);
+    assert_eq!(app.input_mode(), InputMode::Normal);
+    assert_eq!(app.tv(), Some(&living_room()));
+    assert_eq!(app.active_player(), Some(P1));
+}
+
+#[test]
+fn a_roku_without_the_app_cannot_be_picked() {
+    let mut app = tv_playing();
+    press(&mut app, "t");
+    app.update(Msg::TvsFound(three_rokus()));
+    press(&mut app, "kk");
+    assert_eq!(app.tv_cursor(), 0, "the Roku Express row");
+    assert_eq!(key(&mut app, Key::Enter), vec![]);
+    assert_eq!(app.input_mode(), InputMode::Tvs, "the list stays open");
+    assert_eq!(app.message(), Some("Roku Express: developer mode off"));
+    assert_eq!(app.tv(), Some(&living_room()));
+}
+
+#[test]
+fn picking_another_tv_saves_it_and_continues_the_video_there() {
+    let mut app = tv_playing();
+    at(&mut app, P1, "a1", Mode::Watch, 83.0);
+    press(&mut app, "t");
+    app.update(Msg::TvsFound(three_rokus()));
+    press(&mut app, "j");
+    let start = Effect::StartTvPlayer {
+        player: P2,
+        tv: bedroom(),
+        stream: stream("a1", Mode::Watch),
+        title: "Lofi beats to study to".into(),
+        start: Some(83.0),
+    };
+    assert_eq!(key(&mut app, Key::Enter), vec![Effect::SaveTv(bedroom()), Effect::Stop(P1), start]);
+    assert_eq!(app.input_mode(), InputMode::Normal);
+    assert_eq!(app.tv(), Some(&bedroom()));
+    assert_eq!(app.active_player(), Some(P2));
+    assert_eq!(app.player_count(), (1, 1), "the old TV Player is gone");
+}
+
+#[test]
+fn the_queue_goes_on_on_the_new_tv() {
+    let mut app = tv_playing();
+    press(&mut app, "j");
+    press(&mut app, "a");
+    press(&mut app, "j");
+    press(&mut app, "a");
+    press(&mut app, "5");
+    key(&mut app, Key::Enter);
+    at(&mut app, P1, "b2", Mode::Watch, 42.0);
+    press(&mut app, "t");
+    app.update(Msg::TvsFound(three_rokus()));
+    press(&mut app, "j");
+    key(&mut app, Key::Enter);
+    app.update(Msg::PlayerStarted { player: P2, result: Ok(()) });
+    assert_eq!(app.queue_playing_row(), Some(0));
+    assert_eq!(no_saves(ended(&mut app, P2, "b2", Mode::Watch)), vec![load(P2, "c3", "Synthwave for coding", Mode::Watch)]);
+}
+
+#[test]
+fn picking_the_tv_that_plays_now_changes_nothing() {
+    let mut app = tv_playing();
+    press(&mut app, "t");
+    app.update(Msg::TvsFound(three_rokus()));
+    assert_eq!(key(&mut app, Key::Enter), vec![]);
+    assert_eq!(app.input_mode(), InputMode::Normal);
+    assert_eq!(app.active_player(), Some(P1));
+}

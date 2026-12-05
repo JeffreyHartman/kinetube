@@ -164,6 +164,9 @@ pub enum InputMode {
     ClearQueue,
     /// The Quality picker: `j`/`k` move, Enter picks, Esc closes.
     Quality,
+    /// The TV list: the Rokus a scan found. `j`/`k` move, Enter picks one
+    /// with the kinetube app, Esc closes.
+    Tvs,
 }
 
 /// Loading state of a tab's Feed.
@@ -374,6 +377,10 @@ pub struct App {
     /// The TV that TV Players play on, once one is chosen.
     tv: Option<Tv>,
     tv_wait: Option<TvWait>,
+    /// The TV list's Rokus, `None` while the scan runs.
+    tv_list: Option<Vec<FoundTv>>,
+    /// The highlighted row of the TV list.
+    tv_cursor: usize,
 }
 
 impl App {
@@ -436,6 +443,8 @@ impl App {
             queue_cursor: 0,
             tv,
             tv_wait: None,
+            tv_list: None,
+            tv_cursor: 0,
         };
         let effects = app.ensure_loaded();
         (app, effects)
@@ -569,6 +578,21 @@ impl App {
         self.resolved.get(&video.id)?.0.tallest()
     }
 
+    /// The Rokus in the TV list, `None` while the scan runs.
+    pub fn tv_list(&self) -> Option<&[FoundTv]> {
+        self.tv_list.as_deref()
+    }
+
+    /// The highlighted row of the TV list.
+    pub fn tv_cursor(&self) -> usize {
+        self.tv_cursor
+    }
+
+    /// The TV that TV Players play on.
+    pub fn tv(&self) -> Option<&Tv> {
+        self.tv.as_ref()
+    }
+
     pub fn log(&self) -> &[LogLine] {
         &self.log
     }
@@ -675,6 +699,7 @@ impl App {
                 vec![]
             }
             InputMode::Quality => self.on_quality_key(key),
+            InputMode::Tvs => self.on_tv_list_key(key),
         }
     }
 
@@ -769,6 +794,7 @@ impl App {
             Key::Char('a') => self.add_to_queue(Mode::Watch),
             Key::Char('A') => self.add_to_queue(Mode::Listen),
             Key::Char('P') => self.request_play(Mode::Watch, Target::NewPlayer),
+            Key::Char('t') if self.tv_player().is_some() => self.open_tv_list(),
             Key::Char('t') => self.request_play(Mode::Watch, Target::Tv),
             Key::Char('c') => self.open_channel(),
             Key::Char('o') => self.selected_page().map(Effect::OpenUrl).into_iter().collect(),
@@ -1416,6 +1442,10 @@ impl App {
     /// the kinetube app (the one it had before, if that one answered), and
     /// that TV is saved.
     fn on_tvs_found(&mut self, found: Vec<FoundTv>) -> Vec<Effect> {
+        if self.mode == InputMode::Tvs && self.tv_list.is_none() {
+            self.fill_tv_list(found);
+            return vec![];
+        }
         if !self.tv_wait.as_ref().is_some_and(|w| w.player.is_none()) {
             return vec![];
         }
@@ -1455,6 +1485,88 @@ impl App {
         }
         let prefer = self.tv.take().map(|tv| tv.serial);
         self.find_tv(wait.video, prefer)
+    }
+
+    // ---- the TV list -----------------------------------------------------------
+
+    /// `t` while a TV Player runs: scan for Rokus to switch to.
+    fn open_tv_list(&mut self) -> Vec<Effect> {
+        self.mode = InputMode::Tvs;
+        self.tv_list = None;
+        self.tv_cursor = 0;
+        vec![Effect::FindTvs]
+    }
+
+    /// The cursor starts on the TV that plays now, else on the first Roku
+    /// that can be picked.
+    fn fill_tv_list(&mut self, found: Vec<FoundTv>) {
+        let now = self.tv.as_ref().map(|tv| &tv.serial);
+        self.tv_cursor = found
+            .iter()
+            .position(|f| Some(&f.tv.serial) == now)
+            .or_else(|| found.iter().position(|f| f.has_app))
+            .unwrap_or(0);
+        self.tv_list = Some(found);
+    }
+
+    fn on_tv_list_key(&mut self, key: Key) -> Vec<Effect> {
+        let last = self.tv_list.as_ref().map_or(0, |l| l.len().saturating_sub(1));
+        match key {
+            Key::Char('j') | Key::Down => self.tv_cursor = (self.tv_cursor + 1).min(last),
+            Key::Char('k') | Key::Up => self.tv_cursor = self.tv_cursor.saturating_sub(1),
+            Key::Esc => self.mode = InputMode::Normal,
+            Key::Enter => {
+                let Some(pick) = self.tv_list.as_ref().and_then(|l| l.get(self.tv_cursor)) else {
+                    return vec![];
+                };
+                if !pick.has_app {
+                    self.message = Some(format!("{}: developer mode off", pick.name));
+                    return vec![];
+                }
+                let (name, tv) = (pick.name.clone(), pick.tv.clone());
+                self.mode = InputMode::Normal;
+                return self.switch_tv(name, tv);
+            }
+            _ => {}
+        }
+        vec![]
+    }
+
+    /// Make `tv` the TV and save it. The TV Player there replaces the old
+    /// one, and the Video the old one played continues at its position.
+    fn switch_tv(&mut self, name: String, tv: Tv) -> Vec<Effect> {
+        if self.tv.as_ref().is_some_and(|now| now.serial == tv.serial) {
+            return vec![];
+        }
+        self.write_log(LogKind::Ok, format!("TV: {name} at {}", tv.address));
+        self.tv = Some(tv.clone());
+        let mut fx = vec![Effect::SaveTv(tv)];
+        let Some(old) = self.tv_player() else { return fx };
+        let slot = self.players.iter().find(|p| p.id == old).expect("tv_player is a slot");
+        let loaded = slot.loaded.clone();
+        let status = slot.status.clone().filter(|s| s.stream.as_ref() == loaded.as_ref().map(|(_, _, st)| st));
+        fx.push(Effect::Stop(old));
+        self.players.retain(|p| p.id != old);
+        self.tv_wait = None;
+        let Some((video, _, _)) = loaded.filter(|_| !status.as_ref().is_some_and(|s| s.ended)) else {
+            if self.active == Some(old) {
+                self.active = self.players.last().map(|p| p.id);
+            }
+            return fx;
+        };
+        let sent_elsewhere = self.sent.clone().filter(|(p, _)| *p != old);
+        let start = status.and_then(|s| s.position);
+        let started = self.send(&video, Mode::Watch, Target::Tv, start);
+        if sent_elsewhere.is_some() {
+            self.sent = sent_elsewhere;
+        }
+        if let Some(Effect::StartTvPlayer { player, .. }) = started.first() {
+            self.tv_wait = Some(TvWait { video, player: Some(*player), scanned: true, prefer: None });
+        } else if self.active == Some(old) {
+            self.active = self.players.last().map(|p| p.id);
+        }
+        fx.extend(started);
+        fx
     }
 
     fn to_active(&self, f: impl FnOnce(PlayerId) -> Effect) -> Vec<Effect> {

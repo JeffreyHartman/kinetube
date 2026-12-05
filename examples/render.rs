@@ -6,9 +6,9 @@
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use std::collections::HashMap;
-use kinetube::app::{App, Key, LogKind, Msg, PlayerId};
+use kinetube::app::{App, Key, LogKind, Msg, PlayerId, Saved};
 use kinetube::look::Layout;
-use kinetube::domain::Feed;
+use kinetube::domain::{Feed, FoundTv, Tv};
 use kinetube::player::Status;
 use kinetube::ui::{self, View};
 
@@ -30,6 +30,7 @@ fn main() {
     let full = std::fs::read_to_string("tests/fixtures/video_full.json").unwrap();
     let resolved = kinetube::ytdlp::parse_resolved(&full).unwrap();
     let full_resolved = resolved.clone();
+    let living_room = Tv { address: "192.168.1.172:8060".into(), serial: "X026009ABC12".into() };
 
     let (mut app, _) = App::new();
     show("loading", &app);
@@ -96,6 +97,24 @@ fn main() {
     app.update(Msg::Key(Key::Char('j')));
     show("quality picker, a Video that tops out at 720p", &app);
     app.update(Msg::Key(Key::Esc));
+
+    // A TV Player runs; t opens the TV list.
+    let saved = Saved { tv: Some(living_room.clone()), ..Default::default() };
+    let (mut tv_app, _) = App::with_saved(saved);
+    tv_app.update(Msg::FeedLoaded { feed: Feed::Home, result: Ok(videos.clone()) });
+    let id = tv_app.selected().unwrap().id.clone();
+    tv_app.update(Msg::Resolved { id, result: Ok(full_resolved.clone()) });
+    tv_app.update(Msg::Key(Key::Char('t')));
+    tv_app.update(Msg::PlayerStarted { player: PlayerId(1), result: Ok(()) });
+    tv_app.update(Msg::Key(Key::Char('t')));
+    show("TV list, scanning", &tv_app);
+    tv_app.update(Msg::TvsFound(vec![
+        FoundTv { tv: Tv { address: "192.168.1.130:8060".into(), serial: "X0EXPRESS".into() }, name: "Roku Express".into(), has_app: false },
+        FoundTv { tv: living_room, name: "Living Room".into(), has_app: true },
+        FoundTv { tv: Tv { address: "192.168.1.180:8060".into(), serial: "X0BEDROOM".into() }, name: "Bedroom".into(), has_app: true },
+    ]));
+    tv_app.update(Msg::Key(Key::Char('j')));
+    show("TV list, Bedroom highlighted, Roku Express greyed out", &tv_app);
 
     // Every other Layout, on Home with a few Log lines.
     app.update(Msg::Key(Key::Char('1')));
