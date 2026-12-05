@@ -11,7 +11,7 @@
 //! is, as picking a Quality does.
 
 use std::time::{Duration, Instant};
-use kinetube::domain::{Feed, Mode, Quality};
+use kinetube::domain::{Feed, Mode, Play, Quality};
 use kinetube::player::{self, Backend};
 use kinetube::ytdlp::YtDlp;
 
@@ -41,13 +41,13 @@ async fn main() -> anyhow::Result<()> {
     println!("Player backend: {backend:?}");
     let sock = std::path::PathBuf::from("/tmp/kine-smoke.sock");
     let t = Instant::now();
-    let ipc = player::launch(&backend, &sock, a.listen.as_deref().unwrap(), &home[0].title, Mode::Listen, None).await?;
+    let ipc = player::launch(&backend, &sock, &play(a.listen.as_deref().unwrap(), &home[0].title, Mode::Listen, None)).await?;
     println!("Player up in {:.1?}", t.elapsed());
     let s = ipc.status().await?;
     anyhow::ensure!(s.stream.as_deref() == a.listen.as_deref(), "the first Video is not loaded");
     // A resumed Queue Video starts mid-Video: a third of the way in.
     let start = home[1].duration.map_or(10.0, |d| (d / 3) as f64);
-    ipc.load(b.listen.as_deref().unwrap(), &home[1].title, Mode::Listen, Some(start)).await?;
+    ipc.load(&play(b.listen.as_deref().unwrap(), &home[1].title, Mode::Listen, Some(start))).await?;
     tokio::time::sleep(Duration::from_secs(4)).await;
     let s = ipc.status().await?;
     println!("Now Playing: {:?} at {:?}/{:?} paused={} ended={}",
@@ -58,7 +58,7 @@ async fn main() -> anyhow::Result<()> {
     // Picking a Quality restarts the Video at the same position.
     let low = b.stream(Mode::Watch, Quality::P360).unwrap();
     let here = s.position.unwrap();
-    ipc.load(low, &home[1].title, Mode::Watch, Some(here)).await?;
+    ipc.load(&play(low, &home[1].title, Mode::Watch, Some(here))).await?;
     tokio::time::sleep(Duration::from_secs(4)).await;
     let s = ipc.status().await?;
     println!("At 360p: {:?} at {:?}", s.title, s.position);
@@ -74,4 +74,8 @@ async fn main() -> anyhow::Result<()> {
         .arg("echo '{\"command\":[\"quit\"]}' | nc -U -w 1 /tmp/kine-smoke.sock")
         .output();
     Ok(())
+}
+
+fn play(stream: &str, title: &str, mode: Mode, start: Option<f64>) -> Play {
+    Play { stream: stream.into(), title: title.into(), mode, start }
 }

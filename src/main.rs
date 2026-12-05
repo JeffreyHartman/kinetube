@@ -16,16 +16,11 @@ use tokio::sync::{Semaphore, mpsc};
 use kinetube::app::{App, Effect, Key, LogKind, Msg, PlayerId, Saved, TICK_MS};
 use kinetube::look::Look;
 use kinetube::saved;
-use kinetube::domain::{Mode, QueueEntry, Tv};
+use kinetube::domain::{Play, QueueEntry, Tv};
 use kinetube::tv::TvPlayer;
-use kinetube::player::{self, Backend, Ipc};
+use kinetube::player::{self, Backend, Ipc, Status};
 use kinetube::ui::{self, View};
 use kinetube::ytdlp::YtDlp;
-
-/// Commands for one Player's task, run in order.
-enum PlayerCmd {
-    Effect(Effect),
-}
 
 struct Runtime {
     tx: mpsc::UnboundedSender<Msg>,
@@ -38,7 +33,8 @@ struct Runtime {
     /// The running Prefetch. Aborting its task drops the yt-dlp child, and
     /// `kill_on_drop` kills it.
     prefetch: Option<(String, tokio::task::AbortHandle)>,
-    players: HashMap<PlayerId, mpsc::UnboundedSender<PlayerCmd>>,
+    /// Each Player's task, which runs the commands sent here in order.
+    players: HashMap<PlayerId, mpsc::UnboundedSender<Effect>>,
 }
 
 #[tokio::main]
@@ -239,6 +235,13 @@ impl Runtime {
         })
     }
 
+    /// Start a Player's task; its commands go through `self.players`.
+    fn spawn_player(&mut self, player: PlayerId, launch: Launch, play: Play) {
+        let (ptx, prx) = mpsc::unbounded_channel();
+        self.players.insert(player, ptx);
+        tokio::spawn(player_task(player, launch, play, prx, self.tx.clone()));
+    }
+
     fn perform(&mut self, effect: Effect) {
         match &effect {
             Effect::PollStatus(_) | Effect::FetchThumbnail(_) | Effect::FetchDetails(_) => {}
@@ -299,19 +302,13 @@ impl Runtime {
                     }
                 });
             }
-            Effect::StartPlayer { player, stream, title, mode, start } => {
-                report(&tx, LogKind::Info, format!("player {}: start {mode:?} “{title}”", player.0));
-                let (ptx, prx) = mpsc::unbounded_channel();
-                self.players.insert(player, ptx);
-                let backend = self.backend.clone();
-                tokio::spawn(player_task(player, backend, stream, title, mode, start, prx, tx));
+            Effect::StartPlayer { player, play } => {
+                report(&tx, LogKind::Info, format!("player {}: start {:?} “{}”", player.0, play.mode, play.title));
+                self.spawn_player(player, Launch::Window(self.backend.clone()), play);
             }
-            Effect::StartTvPlayer { player, tv, stream, title, start } => {
-                report(&tx, LogKind::Info, format!("TV player {}: start “{title}” on {}", player.0, tv.address));
-                let (ptx, prx) = mpsc::unbounded_channel();
-                self.players.insert(player, ptx);
-                // ECP calls block, so the TV Player gets a thread of its own.
-                std::thread::spawn(move || tv_task(player, tv, stream, title, start, prx, tx));
+            Effect::StartTvPlayer { player, tv, play } => {
+                report(&tx, LogKind::Info, format!("TV player {}: start “{}” on {}", player.0, play.title, tv.address));
+                self.spawn_player(player, Launch::Tv(tv), play);
             }
             Effect::FindTvs => {
                 tokio::task::spawn_blocking(move || {
@@ -329,7 +326,7 @@ impl Runtime {
                 // commands already queued, such as a Stop.
                 self.players.remove(&player);
             }
-            Effect::SaveTv(tv) =>save_state("tv", "the TV", &saved::tv_text(&tv)),
+            Effect::SaveTv(tv) => save_state("tv", "the TV", &saved::tv_text(&tv)),
             Effect::OpenUrl(url) => {
                 let opener = if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
                 let _ = std::process::Command::new(opener)
@@ -352,7 +349,7 @@ impl Runtime {
                     _ => return,
                 };
                 if let Some(ptx) = self.players.get(&player) {
-                    if ptx.send(PlayerCmd::Effect(other)).is_err() {
+                    if ptx.send(other).is_err() {
                         log(&format!("player {} task is gone", player.0));
                         self.players.remove(&player);
                     }
@@ -364,122 +361,138 @@ impl Runtime {
     }
 }
 
-/// Owns one Player: starts it, then runs its commands in order. Reports
-/// start failure and closure back to the app as Msgs.
-async fn player_task(
-    player: PlayerId,
-    backend: Arc<Backend>,
-    stream: String,
-    title: String,
-    mode: Mode,
-    start: Option<f64>,
-    mut cmds: mpsc::UnboundedReceiver<PlayerCmd>,
-    tx: mpsc::UnboundedSender<Msg>,
-) {
-    let socket = socket_path(player);
-    let ipc: Ipc = match player::launch(&backend, &socket, &stream, &title, mode, start).await {
-        Ok(ipc) => {
-            let _ = tx.send(Msg::PlayerStarted { player, result: Ok(()) });
-            ipc
-        }
-        Err(e) => {
-            report(&tx, LogKind::Err, format!("player {} failed to start: {e}", player.0));
-            let _ = tx.send(Msg::PlayerStarted { player, result: Err(e.to_string()) });
-            return;
-        }
-    };
-    report(&tx, LogKind::Ok, format!("player {} started", player.0));
-    let mut was_ended = false;
-    while let Some(PlayerCmd::Effect(e)) = cmds.recv().await {
-        let what = format!("{e:?}");
-        if let Some(cmd) = describe(&e) {
-            report(&tx, LogKind::Info, format!("player {} → {cmd}", player.0));
-        }
-        let r = match e {
-            Effect::Load { stream, title, mode, start, .. } => ipc.load(&stream, &title, mode, start).await,
-            Effect::TogglePause(_) => ipc.toggle_pause().await,
-            Effect::Stop(_) => ipc.stop().await,
-            Effect::Seek(_, s) => ipc.seek(s).await,
-            Effect::PollStatus(_) => {
-                let result = ipc.status().await.map_err(|e| e.to_string());
-                let closed = result.is_err();
-                let ended = result.as_ref().is_ok_and(|s| s.ended);
-                if ended && !was_ended {
-                    report(&tx, LogKind::Info, format!("player {}: Video ended", player.0));
-                }
-                was_ended = ended;
-                let _ = tx.send(Msg::PlayerStatus { player, result });
-                if closed {
-                    report(&tx, LogKind::Warn, format!("player {} closed", player.0));
-                    break;
-                }
-                Ok(())
-            }
-            _ => Ok(()),
-        };
-        if let Err(err) = &r {
-            log(&format!("player {}: {} failed: {err}", player.0, truncate(&what, 120)));
-            let _ = tx.send(Msg::Log { text: format!("player {}: command failed: {err}", player.0), kind: LogKind::Err });
-        }
-        if r.is_err() && ipc.status().await.is_err() {
-            let _ = tx.send(Msg::PlayerStatus { player, result: Err("player closed".into()) });
-            break;
-        }
-    }
-    let _ = std::fs::remove_file(&socket);
+/// How to start a Player: a window on this computer, or a TV.
+enum Launch {
+    Window(Arc<Backend>),
+    Tv(Tv),
 }
 
-/// Owns one TV Player, on a thread of its own: checks the TV answers, turns
-/// it on and opens the kinetube app, then runs its commands in order.
-/// Quitting kinetube sends the TV nothing, so it finishes its Video.
-fn tv_task(
+/// A running Player as its task drives it: a window (IINA or mpv) over its
+/// IPC socket, or a TV over ECP. ECP calls block, so the TV's run in
+/// `block_in_place`, which keeps the other tasks running.
+enum Connection {
+    Window { ipc: Ipc, socket: PathBuf },
+    Tv(TvPlayer),
+}
+
+impl Connection {
+    async fn start(player: PlayerId, launch: Launch, play: &Play) -> Result<Connection> {
+        match launch {
+            Launch::Window(backend) => {
+                let socket = socket_path(player);
+                let ipc = player::launch(&backend, &socket, play).await?;
+                Ok(Connection::Window { ipc, socket })
+            }
+            Launch::Tv(tv) => tokio::task::block_in_place(|| {
+                let mut p = TvPlayer::connect(&tv)?;
+                p.start(play)?;
+                Ok(Connection::Tv(p))
+            }),
+        }
+    }
+
+    async fn load(&mut self, play: &Play) -> Result<()> {
+        match self {
+            Connection::Window { ipc, .. } => ipc.load(play).await,
+            Connection::Tv(tv) => tokio::task::block_in_place(|| tv.load(play)),
+        }
+    }
+
+    async fn toggle_pause(&mut self) -> Result<()> {
+        match self {
+            Connection::Window { ipc, .. } => ipc.toggle_pause().await,
+            Connection::Tv(tv) => tokio::task::block_in_place(|| tv.toggle_pause()),
+        }
+    }
+
+    async fn stop(&mut self) -> Result<()> {
+        match self {
+            Connection::Window { ipc, .. } => ipc.stop().await,
+            Connection::Tv(tv) => tokio::task::block_in_place(|| tv.stop()),
+        }
+    }
+
+    async fn seek(&mut self, by: f64) -> Result<()> {
+        match self {
+            Connection::Window { ipc, .. } => ipc.seek(by).await,
+            Connection::Tv(tv) => tokio::task::block_in_place(|| tv.seek(by)),
+        }
+    }
+
+    async fn status(&mut self) -> Result<Status> {
+        match self {
+            Connection::Window { ipc, .. } => ipc.status().await,
+            Connection::Tv(tv) => tokio::task::block_in_place(|| tv.status()),
+        }
+    }
+
+    /// What the Log calls a Player that stopped answering.
+    fn gone(&self) -> &'static str {
+        match self {
+            Connection::Window { .. } => "player closed",
+            Connection::Tv(_) => "the TV stopped answering",
+        }
+    }
+}
+
+/// "player 2" or "TV player 3", as the Log names a Player.
+fn player_label(player: PlayerId, launch: &Launch) -> String {
+    match launch {
+        Launch::Window(_) => format!("player {}", player.0),
+        Launch::Tv(_) => format!("TV player {}", player.0),
+    }
+}
+
+/// Owns one Player: starts it, then runs its commands in order. Reports
+/// start failure and closure back to the app as Msgs. Ends when the Player
+/// stops answering or the runtime drops `cmds` (`Effect::ForgetPlayer`).
+/// Quitting kinetube sends a TV nothing, so it finishes its Video.
+async fn player_task(
     player: PlayerId,
-    tv: Tv,
-    stream: String,
-    title: String,
-    start: Option<f64>,
-    mut cmds: mpsc::UnboundedReceiver<PlayerCmd>,
+    launch: Launch,
+    play: Play,
+    mut cmds: mpsc::UnboundedReceiver<Effect>,
     tx: mpsc::UnboundedSender<Msg>,
 ) {
-    let started = TvPlayer::connect(&tv).and_then(|mut p| p.start(&stream, &title, start).map(|_| p));
-    let mut tvp = match started {
-        Ok(p) => {
+    let label = player_label(player, &launch);
+    let mut conn = match Connection::start(player, launch, &play).await {
+        Ok(conn) => {
             let _ = tx.send(Msg::PlayerStarted { player, result: Ok(()) });
-            p
+            conn
         }
         Err(e) => {
             let e = format!("{e:#}");
-            report(&tx, LogKind::Err, format!("TV player {} failed to start: {e}", player.0));
+            report(&tx, LogKind::Err, format!("{label} failed to start: {e}"));
             let _ = tx.send(Msg::PlayerStarted { player, result: Err(e) });
             return;
         }
     };
-    report(&tx, LogKind::Ok, format!("TV player {} started", player.0));
+    report(&tx, LogKind::Ok, format!("{label} started"));
     let (mut was_ended, mut was_stopped) = (false, false);
-    while let Some(PlayerCmd::Effect(e)) = cmds.blocking_recv() {
+    while let Some(e) = cmds.recv().await {
         let what = format!("{e:?}");
         if let Some(cmd) = describe(&e) {
-            report(&tx, LogKind::Info, format!("TV player {} → {cmd}", player.0));
+            report(&tx, LogKind::Info, format!("{label} → {cmd}"));
         }
         let r = match e {
-            Effect::Load { stream, title, start, .. } => tvp.load(&stream, &title, start),
-            Effect::TogglePause(_) => tvp.toggle_pause(),
-            Effect::Stop(_) => tvp.stop(),
-            Effect::Seek(_, s) => tvp.seek(s),
+            Effect::Load { play, .. } => conn.load(&play).await,
+            Effect::TogglePause(_) => conn.toggle_pause().await,
+            Effect::Stop(_) => conn.stop().await,
+            Effect::Seek(_, s) => conn.seek(s).await,
             Effect::PollStatus(_) => {
-                let result = tvp.status().map_err(|e| format!("{e:#}"));
+                let result = conn.status().await.map_err(|e| format!("{e:#}"));
                 let closed = result.is_err();
                 let (ended, stopped) = result.as_ref().map_or((false, false), |s| (s.ended, s.stopped));
                 if ended && !was_ended {
-                    report(&tx, LogKind::Info, format!("TV player {}: Video ended", player.0));
+                    report(&tx, LogKind::Info, format!("{label}: Video ended"));
                 }
                 if stopped && !was_stopped {
-                    report(&tx, LogKind::Warn, format!("TV player {}: the kinetube app exited", player.0));
+                    report(&tx, LogKind::Warn, format!("{label}: the kinetube app exited"));
                 }
                 (was_ended, was_stopped) = (ended, stopped);
                 let _ = tx.send(Msg::PlayerStatus { player, result });
                 if closed {
-                    report(&tx, LogKind::Warn, format!("TV player {}: the TV stopped answering", player.0));
+                    report(&tx, LogKind::Warn, format!("{label}: {}", conn.gone()));
                     break;
                 }
                 Ok(())
@@ -487,21 +500,26 @@ fn tv_task(
             _ => Ok(()),
         };
         if let Err(err) = &r {
-            log(&format!("TV player {}: {} failed: {err:#}", player.0, truncate(&what, 120)));
-            let _ = tx.send(Msg::Log { text: format!("TV player {}: command failed: {err:#}", player.0), kind: LogKind::Err });
-            if tvp.status().is_err() {
-                let _ = tx.send(Msg::PlayerStatus { player, result: Err("the TV stopped answering".into()) });
+            log(&format!("{label}: {} failed: {err:#}", truncate(&what, 120)));
+            let _ = tx.send(Msg::Log { text: format!("{label}: command failed: {err:#}"), kind: LogKind::Err });
+            if conn.status().await.is_err() {
+                let _ = tx.send(Msg::PlayerStatus { player, result: Err(conn.gone().into()) });
                 break;
             }
         }
+    }
+    if let Connection::Window { socket, .. } = &conn {
+        let _ = std::fs::remove_file(socket);
     }
 }
 
 /// A Player command as the Log shows it. Polls are not shown.
 fn describe(e: &Effect) -> Option<String> {
     Some(match e {
-        Effect::Load { title, mode, start: None, .. } => format!("load {mode:?} “{title}”"),
-        Effect::Load { title, mode, start: Some(s), .. } => format!("load {mode:?} “{title}” at {s:.0}s"),
+        Effect::Load { play: Play { title, mode, start: None, .. }, .. } => format!("load {mode:?} “{title}”"),
+        Effect::Load { play: Play { title, mode, start: Some(s), .. }, .. } => {
+            format!("load {mode:?} “{title}” at {s:.0}s")
+        }
         Effect::TogglePause(_) => "pause / resume".into(),
         Effect::Stop(_) => "stop".into(),
         Effect::Seek(_, s) => format!("seek {s:+.0}s"),

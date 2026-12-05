@@ -4,8 +4,12 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixListener;
-use kinetube::domain::Mode;
+use kinetube::domain::{Mode, Play};
 use kinetube::player::Ipc;
+
+fn play(stream: &str, title: &str, mode: Mode, start: Option<f64>) -> Play {
+    Play { stream: stream.into(), title: title.into(), mode, start }
+}
 
 /// A stand-in for mpv's JSON IPC server. Records each command it receives and
 /// answers get_property from `props` (missing → "property unavailable").
@@ -57,8 +61,8 @@ fn fake_mpv(props: HashMap<&'static str, Value>) -> FakeMpv {
 async fn load_replaces_the_current_video_and_unpauses() {
     let mpv = fake_mpv(HashMap::new());
     let ipc = Ipc::new(&mpv.path);
-    ipc.load("https://stream.test/96-1", "Song A", Mode::Watch, None).await.unwrap();
-    ipc.load("https://stream.test/140", "Song B", Mode::Listen, None).await.unwrap();
+    ipc.load(&play("https://stream.test/96-1", "Song A", Mode::Watch, None)).await.unwrap();
+    ipc.load(&play("https://stream.test/140", "Song B", Mode::Listen, None)).await.unwrap();
     let got = mpv.received.lock().unwrap().clone();
     assert_eq!(
         got,
@@ -78,7 +82,7 @@ async fn load_replaces_the_current_video_and_unpauses() {
 async fn load_with_a_start_position_starts_the_video_there() {
     let mpv = fake_mpv(HashMap::new());
     let ipc = Ipc::new(&mpv.path);
-    ipc.load("https://stream.test/96-1", "Song A", Mode::Watch, Some(61.5)).await.unwrap();
+    ipc.load(&play("https://stream.test/96-1", "Song A", Mode::Watch, Some(61.5))).await.unwrap();
     let got = mpv.received.lock().unwrap().clone();
     assert_eq!(
         got[0],
@@ -182,7 +186,7 @@ async fn a_player_with_nothing_loaded_is_not_ready() {
 async fn no_playlist_commands_are_ever_sent() {
     let mpv = fake_mpv(HashMap::from([("eof-reached", json!(true))]));
     let ipc = Ipc::new(&mpv.path);
-    ipc.load("https://stream.test/96-1", "Song A", Mode::Watch, None).await.unwrap();
+    ipc.load(&play("https://stream.test/96-1", "Song A", Mode::Watch, None)).await.unwrap();
     ipc.toggle_pause().await.unwrap();
     ipc.seek(10.0).await.unwrap();
     ipc.stop().await.unwrap();

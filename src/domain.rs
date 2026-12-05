@@ -63,6 +63,16 @@ pub enum Mode {
     Listen,
 }
 
+/// What a Player is told to play: a Video's Stream, the title to show, the
+/// Mode, and where to start (seconds; `None` is the beginning).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Play {
+    pub stream: String,
+    pub title: String,
+    pub mode: Mode,
+    pub start: Option<f64>,
+}
+
 /// What a Feed entry lacks: fetched per Video.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Details {

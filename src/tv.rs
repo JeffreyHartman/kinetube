@@ -3,7 +3,7 @@
 //! up in ECP as the app with ID `dev`. Blocking: call from a thread of its
 //! own or `spawn_blocking`.
 
-use crate::domain::{FoundTv, Tv};
+use crate::domain::{FoundTv, Play, Tv};
 use crate::player::Status;
 use anyhow::{Context, Result, bail};
 use std::time::Duration;
@@ -41,17 +41,27 @@ impl Ecp {
     }
 
     /// POST `path` with the query `params`, values percent-encoded.
-    fn post(&self, path: &str, params: &[(&str, &str)]) -> Result<()> {
+    fn post<V: AsRef<str>>(&self, path: &str, params: &[(&str, V)]) -> Result<()> {
         let mut url = format!("{}{path}", self.base);
         for (i, (k, v)) in params.iter().enumerate() {
             url.push(if i == 0 { '?' } else { '&' });
             url.push_str(k);
             url.push('=');
-            url.push_str(&encode(v));
+            url.push_str(&encode(v.as_ref()));
         }
         self.agent.post(&url).send_empty().with_context(|| format!("TV command {path}"))?;
         Ok(())
     }
+}
+
+/// The parameters that tell the kinetube app what to play, for both
+/// `launch/dev` and a `load` input: the Stream URL and the start position.
+fn play_params(play: &Play) -> Vec<(&'static str, String)> {
+    let mut params = vec![("url", play.stream.clone())];
+    if let Some(s) = play.start {
+        params.push(("start", s.to_string()));
+    }
+    params
 }
 
 /// Percent-encode everything except RFC 3986's unreserved characters.
@@ -116,15 +126,10 @@ impl TvPlayer {
 
     /// Turn the TV on and open the kinetube app playing `stream`, `start`
     /// seconds in if given. Returns once the app is open.
-    pub fn start(&mut self, stream: &str, title: &str, start: Option<f64>) -> Result<()> {
-        self.ecp.post("/keypress/PowerOn", &[])?;
-        self.sent(stream, title);
-        let start = start.map(|s| s.to_string());
-        let mut params = vec![("url", stream)];
-        if let Some(s) = &start {
-            params.push(("start", s));
-        }
-        self.ecp.post("/launch/dev", &params)?;
+    pub fn start(&mut self, play: &Play) -> Result<()> {
+        self.ecp.post::<&str>("/keypress/PowerOn", &[])?;
+        self.sent(play);
+        self.ecp.post("/launch/dev", &play_params(play))?;
         let deadline = std::time::Instant::now() + LAUNCH_TIMEOUT;
         while !self.app_open()? {
             if std::time::Instant::now() >= deadline {
@@ -135,24 +140,21 @@ impl TvPlayer {
         Ok(())
     }
 
-    /// Play `stream` now, replacing the Video the TV is on. Starts the app
-    /// again if it has exited.
-    pub fn load(&mut self, stream: &str, title: &str, start: Option<f64>) -> Result<()> {
+    /// Play `play` now, replacing the Video the TV is on. Starts the app
+    /// again if it has exited. The TV plays Watch whatever `play.mode` says.
+    pub fn load(&mut self, play: &Play) -> Result<()> {
         if !self.app_open()? {
-            return self.start(stream, title, start);
+            return self.start(play);
         }
-        let start = start.map(|s| s.to_string());
-        let mut params = vec![("cmd", "load"), ("url", stream)];
-        if let Some(s) = &start {
-            params.push(("start", s));
-        }
-        self.sent(stream, title);
+        self.sent(play);
+        let mut params = vec![("cmd", "load".to_string())];
+        params.extend(play_params(play));
         self.ecp.post("/input", &params)
     }
 
-    fn sent(&mut self, stream: &str, title: &str) {
-        self.stream = Some(stream.into());
-        self.title = Some(title.into());
+    fn sent(&mut self, play: &Play) {
+        self.stream = Some(play.stream.clone());
+        self.title = Some(play.title.clone());
         self.ended = false;
     }
 

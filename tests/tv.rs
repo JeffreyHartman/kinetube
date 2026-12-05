@@ -1,7 +1,7 @@
 //! The TV Player over ECP, checked against a fake Roku HTTP server on a
 //! local port. Each test checks the exact requests the TV gets.
 
-use kinetube::domain::Tv;
+use kinetube::domain::{Mode, Play, Tv};
 use kinetube::player::Status;
 use kinetube::tv::TvPlayer;
 use std::collections::HashMap;
@@ -110,11 +110,16 @@ fn device_info(serial: &str) -> String {
 const STREAM: &str = "https://stream.test/95?a=1&b=x y";
 const STREAM_ENCODED: &str = "https%3A%2F%2Fstream.test%2F95%3Fa%3D1%26b%3Dx%20y";
 
+/// Play `STREAM` (title "Lofi"), `start` seconds in if given.
+fn play(start: Option<f64>) -> Play {
+    Play { stream: STREAM.into(), title: "Lofi".into(), mode: Mode::Watch, start }
+}
+
 #[test]
 fn start_turns_the_tv_on_then_launches_the_app_at_the_position() {
     let roku = FakeRoku::start();
     let mut tv = TvPlayer::connect(&roku.tv()).unwrap();
-    tv.start(STREAM, "Lofi", Some(83.5)).unwrap();
+    tv.start(&play(Some(83.5))).unwrap();
     assert_eq!(
         roku.commands(),
         vec![
@@ -139,8 +144,8 @@ fn paused(xml: &str) -> String {
 fn with_the_app_open_a_load_goes_to_the_app_as_input() {
     let roku = FakeRoku::start();
     let mut tv = TvPlayer::connect(&roku.tv()).unwrap();
-    tv.load(STREAM, "Lofi", None).unwrap();
-    tv.load(STREAM, "Lofi", Some(12.0)).unwrap();
+    tv.load(&play(None)).unwrap();
+    tv.load(&play(Some(12.0))).unwrap();
     assert_eq!(
         roku.commands(),
         vec![
@@ -177,7 +182,7 @@ fn pause_resume_seek_and_stop_go_to_the_app_as_input() {
 fn now_playing_comes_from_the_media_player_query() {
     let roku = FakeRoku::start();
     let mut tv = TvPlayer::connect(&roku.tv()).unwrap();
-    tv.load(STREAM, "Lofi", None).unwrap();
+    tv.load(&play(None)).unwrap();
     roku.reply("/query/media-player", PLAYING_HLS);
     assert_eq!(
         tv.status().unwrap(),
@@ -199,7 +204,7 @@ fn now_playing_comes_from_the_media_player_query() {
 fn an_exited_app_reads_as_stopped() {
     let roku = FakeRoku::start();
     let mut tv = TvPlayer::connect(&roku.tv()).unwrap();
-    tv.load(STREAM, "Lofi", None).unwrap();
+    tv.load(&play(None)).unwrap();
     roku.reply("/query/media-player", PLAYING_HLS);
     roku.reply("/query/active-app", HOME_ACTIVE);
     let s = tv.status().unwrap();
@@ -216,7 +221,7 @@ fn a_load_after_the_app_exited_starts_it_again() {
     roku.reply("/query/active-app", HOME_ACTIVE);
     // The fake TV opens the app once it is launched.
     roku.on_command("/launch/dev", "/query/active-app", DEV_ACTIVE);
-    tv.load(STREAM, "Lofi", Some(5.0)).unwrap();
+    tv.load(&play(Some(5.0))).unwrap();
     assert_eq!(
         roku.commands(),
         vec!["POST /keypress/PowerOn".to_string(), format!("POST /launch/dev?url={STREAM_ENCODED}&start=5")]
@@ -227,7 +232,7 @@ fn a_load_after_the_app_exited_starts_it_again() {
 fn the_end_of_a_video_is_read_from_the_tv() {
     let roku = FakeRoku::start();
     let mut tv = TvPlayer::connect(&roku.tv()).unwrap();
-    tv.load(STREAM, "Lofi", None).unwrap();
+    tv.load(&play(None)).unwrap();
     roku.reply("/query/media-player", PLAYING_HLS);
     assert!(!tv.status().unwrap().ended);
     roku.reply("/query/media-player", &PLAYING_HLS.replace("<position>83456 ms", "<position>3724600 ms"));
@@ -236,7 +241,7 @@ fn the_end_of_a_video_is_read_from_the_tv() {
     assert!(tv.status().unwrap().ended, "the position reached the length");
     roku.reply("/query/media-player", "<player error=\"false\" state=\"close\"/>");
     assert!(tv.status().unwrap().ended, "an ended Video stays ended until the next load");
-    tv.load(STREAM, "Lofi", None).unwrap();
+    tv.load(&play(None)).unwrap();
     roku.reply("/query/media-player", PLAYING_HLS);
     assert!(!tv.status().unwrap().ended, "a new load starts over");
     roku.reply("/query/media-player", &PLAYING_HLS.replace("state=\"play\"", "state=\"finished\""));
@@ -247,7 +252,7 @@ fn the_end_of_a_video_is_read_from_the_tv() {
 fn a_paused_or_live_video_at_its_length_has_not_ended() {
     let roku = FakeRoku::start();
     let mut tv = TvPlayer::connect(&roku.tv()).unwrap();
-    tv.load(STREAM, "Lofi", None).unwrap();
+    tv.load(&play(None)).unwrap();
     let at_length = PLAYING_HLS.replace("<position>83456 ms", "<position>3725000 ms");
     roku.reply("/query/media-player", &paused(&at_length));
     assert!(!tv.status().unwrap().ended, "paused on the last frame by the remote");

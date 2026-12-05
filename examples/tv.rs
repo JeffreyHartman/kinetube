@@ -10,7 +10,7 @@
 //! Now Playing after each step. Then it stops the Video; the app stays open
 //! on a black screen.
 
-use kinetube::domain::{Mode, Quality};
+use kinetube::domain::{Mode, Play, Quality};
 use kinetube::player::Status;
 use kinetube::tv::{self, TvPlayer};
 use kinetube::ytdlp::YtDlp;
@@ -74,7 +74,7 @@ async fn main() -> anyhow::Result<()> {
     tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
         let mut tvp = TvPlayer::connect(&tv)?;
         let t = Instant::now();
-        tvp.start(&stream, "kinetube tv example", Some(30.0))?;
+        tvp.start(&Play { stream, title: "kinetube tv example".into(), mode: Mode::Watch, start: Some(30.0) })?;
         println!("Started the app on {} in {:.1?}", tv.address, t.elapsed());
         let s = wait_for(&mut tvp, "playing", 30, |s| !s.paused && s.position.is_some_and(|p| p >= 30.0))?;
         anyhow::ensure!(s.duration.is_some(), "the TV reports no length");

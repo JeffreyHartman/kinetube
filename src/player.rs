@@ -2,7 +2,7 @@
 //! socket (`--input-ipc-server`). IINA embeds mpv and opens the same socket
 //! when given `--mpv-input-ipc-server=PATH`; see docs/adr/0001.
 
-use crate::domain::Mode;
+use crate::domain::{Mode, Play};
 use anyhow::{Context, Result, anyhow, bail};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
@@ -107,10 +107,10 @@ impl Ipc {
         Ok(())
     }
 
-    /// Play `stream` now, replacing the Video the Player is on. A Player
+    /// Play `play` now, replacing the Video the Player is on. A Player
     /// plays one Video at a time; kinetube holds the Queue (ADR 0005).
-    /// `start` is seconds into the Video; `None` starts at the beginning.
-    pub async fn load(&self, stream: &str, title: &str, mode: Mode, start: Option<f64>) -> Result<()> {
+    pub async fn load(&self, play: &Play) -> Result<()> {
+        let Play { stream, title, mode, start } = play;
         let mut opts = json!({"force-media-title": title});
         if let Some(s) = start {
             opts["start"] = json!(s.to_string());
@@ -181,16 +181,10 @@ impl Backend {
     }
 }
 
-/// Start a new Player playing `stream`, with its IPC socket at `socket`,
-/// `start` seconds in if given. Returns once the socket accepts connections.
-pub async fn launch(
-    backend: &Backend,
-    socket: &Path,
-    stream: &str,
-    title: &str,
-    mode: Mode,
-    start: Option<f64>,
-) -> Result<Ipc> {
+/// Start a new Player playing `play`, with its IPC socket at `socket`.
+/// Returns once the socket accepts connections.
+pub async fn launch(backend: &Backend, socket: &Path, play: &Play) -> Result<Ipc> {
+    let Play { stream, title, mode, start } = play;
     let _ = std::fs::remove_file(socket);
     let sock = socket.display().to_string();
     let mut cmd = match backend {
@@ -205,7 +199,7 @@ pub async fn launch(
                 .arg("--mpv-cache=yes")
                 .arg("--mpv-demuxer-max-bytes=150MiB")
                 .arg(format!("--mpv-force-media-title={title}"));
-            if mode == Mode::Listen {
+            if *mode == Mode::Listen {
                 // A live stream has no audio-only Stream; music mode would show its video.
                 c.arg("--music-mode").arg("--mpv-vid=no");
             }
@@ -228,7 +222,7 @@ pub async fn launch(
                 .arg("--cache=yes")
                 .arg("--demuxer-max-bytes=150MiB")
                 .arg(format!("--force-media-title={title}"));
-            if mode == Mode::Listen {
+            if *mode == Mode::Listen {
                 c.arg("--vid=no");
             }
             if let Some(s) = start {

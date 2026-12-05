@@ -4,7 +4,7 @@
 //! more `Msg`s. Terms follow GLOSSARY.md.
 
 use crate::look::Look;
-use crate::domain::{Details, Feed, FoundTv, Mode, Quality, QueueEntry, Resolved, Tv, Video};
+use crate::domain::{Details, Feed, FoundTv, Mode, Play, Quality, QueueEntry, Resolved, Tv, Video};
 use crate::player::Status;
 use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
 use nucleo_matcher::{Config, Matcher, Utf32Str};
@@ -95,17 +95,16 @@ pub enum Effect {
     /// Stop a Prefetch the cursor has left. A result already on its way
     /// may still arrive; it is kept like any other.
     CancelPrefetch(String),
-    /// Start a new Player on this Stream, at `start` seconds if given.
-    StartPlayer { player: PlayerId, stream: String, title: String, mode: Mode, start: Option<f64> },
+    /// Start a new Player playing `play`.
+    StartPlayer { player: PlayerId, play: Play },
     /// Start a TV Player on `tv`: turn the TV on and open the kinetube app
-    /// on this Stream, at `start` seconds if given. A TV always plays Watch.
-    /// Fails with `PlayerStarted` `Err` when the TV does not answer.
-    StartTvPlayer { player: PlayerId, tv: Tv, stream: String, title: String, start: Option<f64> },
+    /// playing `play`. A TV always plays Watch. Fails with `PlayerStarted`
+    /// `Err` when the TV does not answer.
+    StartTvPlayer { player: PlayerId, tv: Tv, play: Play },
     /// Scan the home network for Rokus; answered by `Msg::TvsFound`.
     FindTvs,
-    /// Play this Stream now, replacing the Video the Player is on. Starts at
-    /// `start` seconds if given, otherwise at the beginning.
-    Load { player: PlayerId, stream: String, title: String, mode: Mode, start: Option<f64> },
+    /// Play `play` now, replacing the Video the Player is on.
+    Load { player: PlayerId, play: Play },
     TogglePause(PlayerId),
     /// Stop as if the Video ended.
     Stop(PlayerId),
@@ -295,21 +294,18 @@ struct PlayerSlot {
     is_tv: bool,
 }
 
-/// A Video kinetube sent to a Player, in a Mode, as a Stream.
+/// A Video kinetube sent to a Player, and how it was told to play it.
 #[derive(Debug, Clone)]
 struct Loaded {
     video: Video,
-    mode: Mode,
-    stream: String,
-    /// Where it was sent to start, in seconds.
-    start: Option<f64>,
+    play: Play,
 }
 
 impl PlayerSlot {
     /// Now Playing, if it is about the Stream kinetube last sent here.
     fn loaded_status(&self) -> Option<&Status> {
         let loaded = self.loaded.as_ref()?;
-        self.status.as_ref().filter(|s| s.stream.as_ref() == Some(&loaded.stream))
+        self.status.as_ref().filter(|s| s.stream.as_ref() == Some(&loaded.play.stream))
     }
 
     /// The best known position of the loaded Video: the last poll of its
@@ -317,7 +313,7 @@ impl PlayerSlot {
     fn position(&self) -> Option<f64> {
         match self.loaded_status() {
             Some(s) => s.position,
-            None => self.loaded.as_ref()?.start,
+            None => self.loaded.as_ref()?.play.start,
         }
     }
 
@@ -1264,28 +1260,25 @@ impl App {
             self.message = Some(format!("“{}” has no playable stream", video.title));
             return vec![];
         };
-        let stream = stream.to_string();
-        let title = video.title.clone();
-        let fx = match (to, target) {
-            (Some(player), _) => {
-                self.active = Some(player);
-                vec![Effect::Load { player, stream: stream.clone(), title, mode, start }]
-            }
+        let play = Play { stream: stream.to_string(), title: video.title.clone(), mode, start };
+        let (player, fx) = match (to, target) {
+            (Some(player), _) => (player, Effect::Load { player, play: play.clone() }),
             (None, Target::TvPlayer) => {
                 let Some(tv) = self.saved_tv.clone() else { return vec![] };
                 let player = self.new_player(true);
-                vec![Effect::StartTvPlayer { player, tv, stream: stream.clone(), title, start }]
+                (player, Effect::StartTvPlayer { player, tv, play: play.clone() })
             }
             (None, _) => {
                 let player = self.new_player(false);
-                vec![Effect::StartPlayer { player, stream: stream.clone(), title, mode, start }]
+                (player, Effect::StartPlayer { player, play: play.clone() })
             }
         };
-        if let Some(slot) = self.players.iter_mut().find(|p| Some(p.id) == self.active) {
-            slot.loaded = Some(Loaded { video: video.clone(), mode, stream: stream.clone(), start });
+        self.active = Some(player);
+        self.last_sent = Some(SentStream { player, stream: play.stream.clone() });
+        if let Some(slot) = self.players.iter_mut().find(|p| p.id == player) {
+            slot.loaded = Some(Loaded { video: video.clone(), play });
         }
-        self.last_sent = self.active.map(|player| SentStream { player, stream });
-        fx
+        vec![fx]
     }
 
     // ---- Quality ------------------------------------------------------------
@@ -1324,7 +1317,9 @@ impl App {
     /// when it arrives, at the position the Video has reached by then.
     fn restart_in_quality_on(&mut self, player: PlayerId) -> Vec<Effect> {
         let Some(slot) = self.players.iter().find(|p| p.id == player) else { return vec![] };
-        let Some(Loaded { video, mode: Mode::Watch, stream: old, .. }) = slot.loaded.clone() else { return vec![] };
+        let Some(Loaded { video, play: Play { mode: Mode::Watch, stream: old, .. } }) = slot.loaded.clone() else {
+            return vec![];
+        };
         if slot.loaded_ended() {
             return vec![];
         }
@@ -1338,15 +1333,14 @@ impl App {
         if stream == old {
             return vec![];
         }
-        let stream = stream.to_string();
+        let play = Play { stream: stream.to_string(), title: video.title.clone(), mode: Mode::Watch, start: position };
         if let Some(sent) = self.last_sent.as_mut().filter(|l| l.player == player) {
-            sent.stream = stream.clone();
+            sent.stream = play.stream.clone();
         }
-        let title = video.title.clone();
         if let Some(slot) = self.players.iter_mut().find(|p| p.id == player) {
-            slot.loaded = Some(Loaded { video, mode: Mode::Watch, stream: stream.clone(), start: position });
+            slot.loaded = Some(Loaded { video, play: play.clone() });
         }
-        vec![Effect::Load { player, stream, title, mode: Mode::Watch, start: position }]
+        vec![Effect::Load { player, play }]
     }
 
     // ---- the Queue ----------------------------------------------------------

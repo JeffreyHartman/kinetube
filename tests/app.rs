@@ -244,7 +244,7 @@ fn a_new_search_replaces_the_old_results() {
 // ---- Prefetch, play, Queue, Players ----------------------------------------
 
 use kinetube::app::{DetailsState, PlayerId};
-use kinetube::domain::{Details, Mode, Quality, Resolved, WatchStream};
+use kinetube::domain::{Details, Mode, Play, Quality, Resolved, WatchStream};
 use kinetube::player::Status;
 
 const P1: PlayerId = PlayerId(1);
@@ -288,13 +288,7 @@ fn key(app: &mut App, k: Key) -> Vec<Effect> {
 
 fn start(player: PlayerId, id: &str, title: &str, mode: Mode) -> Effect {
     let kind = if mode == Mode::Watch { "watch" } else { "listen" };
-    Effect::StartPlayer {
-        player,
-        stream: format!("https://stream.test/{id}/{kind}"),
-        title: title.into(),
-        mode,
-        start: None,
-    }
+    Effect::StartPlayer { player, play: Play { stream: format!("https://stream.test/{id}/{kind}"), title: title.into(), mode, start: None } }
 }
 
 fn stream(id: &str, mode: Mode) -> String {
@@ -303,12 +297,12 @@ fn stream(id: &str, mode: Mode) -> String {
 }
 
 fn load(player: PlayerId, id: &str, title: &str, mode: Mode) -> Effect {
-    Effect::Load { player, stream: stream(id, mode), title: title.into(), mode, start: None }
+    Effect::Load { player, play: Play { stream: stream(id, mode), title: title.into(), mode, start: None } }
 }
 
 /// A Load that starts `seconds` into the Video.
 fn load_at(player: PlayerId, id: &str, title: &str, mode: Mode, seconds: f64) -> Effect {
-    Effect::Load { player, stream: stream(id, mode), title: title.into(), mode, start: Some(seconds) }
+    Effect::Load { player, play: Play { stream: stream(id, mode), title: title.into(), mode, start: Some(seconds) } }
 }
 
 /// The Player reports Now Playing: this Video's Stream at `position`.
@@ -1086,13 +1080,7 @@ fn a_queue_video_whose_player_closed_resumes_where_it_stopped() {
     press(&mut app, "5");
     assert_eq!(
         key(&mut app, Key::Enter),
-        vec![Effect::StartPlayer {
-            player: P2,
-            stream: stream("a1", Mode::Watch),
-            title: "Lofi beats to study to".into(),
-            mode: Mode::Watch,
-            start: Some(61.5),
-        }]
+        vec![Effect::StartPlayer { player: P2, play: Play { stream: stream("a1", Mode::Watch), title: "Lofi beats to study to".into(), mode: Mode::Watch, start: Some(61.5) } }]
     );
 }
 
@@ -1362,13 +1350,7 @@ fn the_log_keeps_only_the_newest_lines() {
 // ---- Quality --------------------------------------------------------------
 
 fn load_720_at(player: PlayerId, id: &str, title: &str, start: Option<f64>) -> Effect {
-    Effect::Load {
-        player,
-        stream: format!("https://stream.test/{id}/watch720"),
-        title: title.into(),
-        mode: Mode::Watch,
-        start,
-    }
+    Effect::Load { player, play: Play { stream: format!("https://stream.test/{id}/watch720"), title: title.into(), mode: Mode::Watch, start } }
 }
 
 /// Open the Quality picker and pick 720p, one row below 1080p.
@@ -1497,13 +1479,7 @@ fn a_saved_quality_is_used_from_the_start() {
     let fx = key(&mut app, Key::Enter);
     assert_eq!(
         fx,
-        vec![Effect::StartPlayer {
-            player: P1,
-            stream: "https://stream.test/a1/watch720".into(),
-            title: "Lofi beats to study to".into(),
-            mode: Mode::Watch,
-            start: None,
-        }]
+        vec![Effect::StartPlayer { player: P1, play: Play { stream: "https://stream.test/a1/watch720".into(), title: "Lofi beats to study to".into(), mode: Mode::Watch, start: None } }]
     );
     press(&mut app, "Q");
     assert_eq!(app.quality_cursor(), 1, "the picker opens on 720p");
@@ -1543,7 +1519,7 @@ fn with_tv() -> App {
 }
 
 fn start_tv(player: PlayerId, id: &str, title: &str) -> Effect {
-    Effect::StartTvPlayer { player, tv: living_room(), stream: stream(id, Mode::Watch), title: title.into(), start: None }
+    Effect::StartTvPlayer { player, tv: living_room(), play: Play { stream: stream(id, Mode::Watch), title: title.into(), mode: Mode::Watch, start: None } }
 }
 
 #[test]
@@ -1681,7 +1657,7 @@ fn a_saved_tv_that_does_not_answer_is_scanned_for_once() {
     assert_eq!(app.active_player(), None);
     let moved = Tv { address: "192.168.1.99:8060".into(), ..living_room() };
     let fx = app.update(Msg::TvsFound(vec![found(moved.clone(), "Living Room", true)]));
-    let start = Effect::StartTvPlayer { player: P2, tv: moved.clone(), stream: stream("a1", Mode::Watch), title: "Lofi beats to study to".into(), start: None };
+    let start = Effect::StartTvPlayer { player: P2, tv: moved.clone(), play: Play { stream: stream("a1", Mode::Watch), title: "Lofi beats to study to".into(), mode: Mode::Watch, start: None } };
     assert_eq!(fx, vec![Effect::SaveTv(moved), start]);
     assert_eq!(app.update(Msg::PlayerStarted { player: P2, result: Err("the TV did not answer".into()) }), vec![Effect::ForgetPlayer(P2)], "no second scan");
 }
@@ -1754,13 +1730,7 @@ fn picking_another_tv_saves_it_and_continues_the_video_there() {
     press(&mut app, "t");
     app.update(Msg::TvsFound(three_rokus()));
     press(&mut app, "j");
-    let start = Effect::StartTvPlayer {
-        player: P2,
-        tv: bedroom(),
-        stream: stream("a1", Mode::Watch),
-        title: "Lofi beats to study to".into(),
-        start: Some(83.0),
-    };
+    let start = Effect::StartTvPlayer { player: P2, tv: bedroom(), play: Play { stream: stream("a1", Mode::Watch), title: "Lofi beats to study to".into(), mode: Mode::Watch, start: Some(83.0) } };
     assert_eq!(key(&mut app, Key::Enter), vec![Effect::SaveTv(bedroom()), Effect::Stop(P1), Effect::ForgetPlayer(P1), start]);
     assert_eq!(app.input_mode(), InputMode::Normal);
     assert_eq!(app.saved_tv(), Some(&bedroom()));
@@ -1809,13 +1779,7 @@ fn switching_tvs_on_an_old_stream_looks_it_up_first_and_the_old_tv_plays_on() {
     assert_eq!(app.active_player(), Some(P1), "the old TV plays on during the lookup");
     assert_eq!(app.queue_playing_row(), Some(0));
     at(&mut app, P1, "b2", Mode::Watch, 50.0);
-    let start = Effect::StartTvPlayer {
-        player: P2,
-        tv: bedroom(),
-        stream: stream("b2", Mode::Watch),
-        title: "Rainy jazz cafe".into(),
-        start: Some(50.0),
-    };
+    let start = Effect::StartTvPlayer { player: P2, tv: bedroom(), play: Play { stream: stream("b2", Mode::Watch), title: "Rainy jazz cafe".into(), mode: Mode::Watch, start: Some(50.0) } };
     assert_eq!(
         no_saves(resolve_ok(&mut app, "b2")),
         vec![Effect::Stop(P1), Effect::ForgetPlayer(P1), start],
