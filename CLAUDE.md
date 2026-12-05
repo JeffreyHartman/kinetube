@@ -26,7 +26,7 @@ Time inside `app.rs` is counted in `Msg::Tick`s (100 ms). Prefetch, Now Playing 
 1. Name the behavior with glossary terms. If a new concept appears, add it to `GLOSSARY.md` first.
 2. Write a failing test at one of the seams below, then make it pass. One test, then its code, then the next test.
 3. New behavior is a new `Msg` arm or key in `app.rs`, plus an `Effect` if it needs I/O. Only `main.rs` performs `Effect`s.
-4. Done when `cargo test` passes and `cargo build` shows no warnings. For changes to yt-dlp or Player code, `cargo run --example smoke` must also pass. It needs network, a YouTube login in the browser and IINA or mpv, so it runs by hand, not in CI.
+4. Done when `cargo test` passes, `cargo build` shows no warnings, and `cargo install --path .` has put the new build at `~/.cargo/bin/kine`. The user starts `kine` from there, so a change counts as shipped only once it is installed. For changes to yt-dlp or Player code, `cargo run --example smoke` must also pass. It needs network, a YouTube login in the browser and IINA or mpv, so it runs by hand, not in CI.
 
 ## Test seams
 

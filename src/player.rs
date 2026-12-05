@@ -120,12 +120,20 @@ impl Ipc {
             Placement::Now => "replace",
             Placement::Queue => "append-play",
         };
-        let mut cmds = vec![json!(["loadfile", stream, flag, -1, opts])];
-        // IINA keeps the paused state across loads; playing now means playing.
-        if at == Placement::Now {
-            cmds.push(json!(["set_property", "pause", false]));
+        let mut c = Conn::open(&self.path).await?;
+        c.call(json!(["loadfile", stream, flag, -1, opts])).await?;
+        // A Player whose Queue ended waits on the last frame (keep-open), so
+        // append-play does not start the new Video. Move on to it.
+        let ended = at == Placement::Queue
+            && c.property("eof-reached").await?.and_then(|v| v.as_bool()) == Some(true);
+        if ended {
+            c.call(json!(["playlist-next", "force"])).await?;
         }
-        self.send(cmds).await
+        // IINA keeps the paused state across loads; playing now means playing.
+        if at == Placement::Now || ended {
+            c.call(json!(["set_property", "pause", false])).await?;
+        }
+        Ok(())
     }
 
     pub async fn toggle_pause(&self) -> Result<()> {
@@ -225,7 +233,7 @@ pub async fn launch(
                 .arg(format!("--mpv-input-ipc-server={sock}"))
                 .arg("--mpv-hwdec=videotoolbox")
                 .arg("--mpv-ytdl=no")
-                .arg("--mpv-keep-open=no")
+                .arg("--mpv-keep-open=yes")
                 .arg("--mpv-cache=yes")
                 .arg("--mpv-demuxer-max-bytes=150MiB")
                 .arg(format!("--mpv-force-media-title={title}"));

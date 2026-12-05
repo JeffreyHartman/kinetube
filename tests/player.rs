@@ -80,8 +80,11 @@ async fn queueing_appends_and_starts_if_the_player_is_idle() {
     let got = mpv.received.lock().unwrap().clone();
     assert_eq!(
         got,
-        vec![json!(["loadfile", "https://stream.test/140", "append-play", -1,
-                    {"force-media-title": "Song B", "vid": "no"}])]
+        vec![
+            json!(["loadfile", "https://stream.test/140", "append-play", -1,
+                   {"force-media-title": "Song B", "vid": "no"}]),
+            json!(["get_property", "eof-reached"]),
+        ]
     );
 }
 
@@ -176,4 +179,26 @@ async fn a_player_with_an_empty_queue_is_not_ready() {
     let mpv = fake_mpv(HashMap::from([("playlist", json!([]))]));
     let r = kinetube::player::wait_ready(&Ipc::new(&mpv.path), std::time::Duration::from_millis(500)).await;
     assert!(r.is_err());
+}
+
+/// With keep-open, a Player whose Queue ended pauses on the last frame and is
+/// not idle, so append-play alone would leave the queued Video waiting.
+#[tokio::test]
+async fn queueing_after_the_queue_ended_plays_the_new_video() {
+    let mpv = fake_mpv(HashMap::from([("eof-reached", json!(true))]));
+    let ipc = Ipc::new(&mpv.path);
+    ipc.load("https://stream.test/140", "Song B", Mode::Listen, Placement::Queue)
+        .await
+        .unwrap();
+    let got = mpv.received.lock().unwrap().clone();
+    assert_eq!(
+        got,
+        vec![
+            json!(["loadfile", "https://stream.test/140", "append-play", -1,
+                   {"force-media-title": "Song B", "vid": "no"}]),
+            json!(["get_property", "eof-reached"]),
+            json!(["playlist-next", "force"]),
+            json!(["set_property", "pause", false]),
+        ]
+    );
 }
