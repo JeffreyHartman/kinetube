@@ -7,16 +7,18 @@
 //! starts a Player in Listen, loads the second Video in its place (kinetube
 //! holds the Queue, the Player plays one Video), prints Now Playing, stops
 //! the Player and checks that it reports the end of the Video, then closes it.
+//! Between those, it restarts the second Video in Watch at 360p from where it
+//! is, as picking a Quality does.
 
 use std::time::{Duration, Instant};
-use kinetube::domain::{Feed, Mode};
+use kinetube::domain::{Feed, Mode, Quality};
 use kinetube::player::{self, Backend};
 use kinetube::ytdlp::YtDlp;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let y = YtDlp::from_env();
-    println!("yt-dlp: {} · cookies from {} · max {}p", y.bin.display(), y.browser, y.max_height);
+    println!("yt-dlp: {} · cookies from {}", y.bin.display(), y.browser);
 
     let t = Instant::now();
     let home = y.feed(&Feed::Home).await?;
@@ -29,8 +31,10 @@ async fn main() -> anyhow::Result<()> {
     let t = Instant::now();
     let (a, b) = tokio::join!(y.resolve(&home[0].id), y.prefetch(&home[1].id));
     let (a, b) = (a?, b?);
-    println!("Resolved 2 in {:.1?}; watch stream: {}, listen stream: {}",
-        t.elapsed(), a.watch.is_some(), a.listen.is_some());
+    let heights: Vec<u32> = a.watch.iter().map(|w| w.height).collect();
+    println!("Resolved 2 in {:.1?}; watch heights: {heights:?}, listen stream: {}",
+        t.elapsed(), a.listen.is_some());
+    anyhow::ensure!(!b.watch.is_empty(), "the second Video has no Watch Stream");
     println!("  {} chars of description, uploaded {:?}", a.details.description.len(), a.details.upload_date);
 
     let backend = Backend::detect();
@@ -51,6 +55,15 @@ async fn main() -> anyhow::Result<()> {
     anyhow::ensure!(s.stream.as_deref() == b.listen.as_deref(), "Load did not replace the Video");
     anyhow::ensure!(!s.ended, "the new Video reports an end already");
     anyhow::ensure!(s.position.is_some_and(|p| p >= start), "Load did not start at {start} s");
+    // Picking a Quality restarts the Video at the same position.
+    let low = b.stream(Mode::Watch, Quality::P360).unwrap();
+    let here = s.position.unwrap();
+    ipc.load(low, &home[1].title, Mode::Watch, Some(here)).await?;
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    let s = ipc.status().await?;
+    println!("At 360p: {:?} at {:?}", s.title, s.position);
+    anyhow::ensure!(s.stream.as_deref() == Some(low), "the 360p Stream is not loaded");
+    anyhow::ensure!(s.position.is_some_and(|p| p >= here), "the 360p Stream did not start at {here} s");
     ipc.stop().await?;
     tokio::time::sleep(Duration::from_secs(2)).await;
     let s = ipc.status().await?;

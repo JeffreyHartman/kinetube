@@ -81,7 +81,11 @@ async fn run(
     let cell_aspect = font.height as f32 / font.width.max(1) as f32;
     let mut view = View { thumbs: HashMap::new(), frame: 0, cell_aspect };
 
-    let (mut app, effects) = App::with_saved(Saved { look: load_look(), queue: load_queue() });
+    let (mut app, effects) = App::with_saved(Saved {
+        look: load_look(),
+        queue: load_queue(),
+        quality: saved::parse_quality(&read_state("quality")),
+    });
     let player_name = match *rt.backend {
         Backend::Iina(_) => "IINA",
         Backend::Mpv => "mpv",
@@ -310,6 +314,7 @@ impl Runtime {
             Effect::CopyText(text) => copy_to_clipboard(&text),
             Effect::SaveLook(look) => save_look(&look),
             Effect::SaveQueue(queue) => save_state("queue", "the Queue", &saved::queue_text(&queue)),
+            Effect::SaveQuality(quality) => save_state("quality", "the Quality", &saved::quality_text(quality)),
             other => {
                 let player = match &other {
                     Effect::Load { player, .. }

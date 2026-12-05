@@ -120,28 +120,43 @@ impl Format {
 
 /// Parse `yt-dlp -J <video>` output into Details and the Streams for both Modes.
 ///
-/// Watch: one stream with H.264 video AND audio together, at most `max_height`.
+/// Watch: one stream per height with H.264 video AND audio together.
 /// H.264 is the codec the target Macs decode in hardware; VP9/AV1 would be
 /// decoded on the CPU. One combined stream avoids joining separate video and
-/// audio streams, which IINA does not do. Preference: English audio, then
-/// height, then HLS (YouTube's combined streams above 360p are all HLS).
+/// audio streams, which IINA does not do. English audio first, across all
+/// heights; within a height, HLS (YouTube's combined streams above 360p are
+/// all HLS). `Resolved::stream` picks a height for the Quality.
 ///
 /// Listen: audio only, English first, then m4a, then bitrate. Live streams
 /// have no audio-only formats and use their smallest combined stream.
-pub fn parse_resolved(json: &str, max_height: u32) -> Result<crate::domain::Resolved> {
+pub fn parse_resolved(json: &str) -> Result<crate::domain::Resolved> {
     let v: FullVideo = serde_json::from_str(json).context("yt-dlp video JSON")?;
 
-    let watch = v
+    let combined: Vec<&Format> = v
         .formats
         .iter()
-        .filter(|f| f.url.is_some() && f.has_audio())
+        .filter(|f| f.url.is_some() && f.has_audio() && f.height.is_some())
         .filter(|f| f.vcodec.as_deref().is_some_and(|c| c.starts_with("avc1")))
-        .filter(|f| f.height.is_some_and(|h| h <= max_height))
-        .max_by_key(|f| {
-            let hls = f.protocol.as_deref().is_some_and(|p| p.starts_with("m3u8"));
-            (f.language_rank(), f.height.unwrap_or(0), hls)
+        .collect();
+    // The best audio language any combined Stream has. Every height uses
+    // it, so a dub never wins by being taller.
+    let language = combined.iter().map(|f| f.language_rank()).max();
+    let combined: Vec<&Format> =
+        combined.into_iter().filter(|f| Some(f.language_rank()) == language).collect();
+    let mut heights: Vec<u32> = combined.iter().filter_map(|f| f.height).collect();
+    heights.sort_unstable_by(|a, b| b.cmp(a));
+    heights.dedup();
+    let watch = heights
+        .into_iter()
+        .filter_map(|height| {
+            combined
+                .iter()
+                .filter(|f| f.height == Some(height))
+                .max_by_key(|f| f.protocol.as_deref().is_some_and(|p| p.starts_with("m3u8")))
+                .and_then(|f| f.url.clone())
+                .map(|url| crate::domain::WatchStream { height, url })
         })
-        .and_then(|f| f.url.clone());
+        .collect();
 
     let listen = v
         .formats
@@ -182,13 +197,11 @@ pub struct YtDlp {
     pub bin: std::path::PathBuf,
     /// Browser whose YouTube login cookies yt-dlp reads.
     pub browser: String,
-    pub max_height: u32,
 }
 
 impl YtDlp {
-    /// `KINE_YTDLP`, `KINE_BROWSER` and `KINE_MAX_HEIGHT` override the defaults:
-    /// yt-dlp from PATH (or ~/.local/bin), Safari on macOS / Firefox elsewhere,
-    /// 1080p.
+    /// `KINE_YTDLP` and `KINE_BROWSER` override the defaults: yt-dlp from
+    /// PATH (or ~/.local/bin), Safari on macOS / Firefox elsewhere.
     pub fn from_env() -> Self {
         let home = std::env::var("HOME").unwrap_or_default();
         let bin = std::env::var("KINE_YTDLP").map(Into::into).unwrap_or_else(|_| {
@@ -199,10 +212,6 @@ impl YtDlp {
         YtDlp {
             bin,
             browser: std::env::var("KINE_BROWSER").unwrap_or_else(|_| default_browser.into()),
-            max_height: std::env::var("KINE_MAX_HEIGHT")
-                .ok()
-                .and_then(|h| h.parse().ok())
-                .unwrap_or(1080),
         }
     }
 
@@ -271,7 +280,7 @@ impl YtDlp {
     async fn resolve_at(&self, video_id: &str, priority: Priority) -> Result<crate::domain::Resolved> {
         let url = format!("https://www.youtube.com/watch?v={video_id}");
         let json = self.run(&["-J".into(), "--no-playlist".into(), url], priority).await?;
-        parse_resolved(&json, self.max_height)
+        parse_resolved(&json)
     }
 }
 

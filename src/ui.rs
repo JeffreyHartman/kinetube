@@ -3,7 +3,7 @@
 //! Every Layout has the tabs line on top and the Now Playing bar below.
 
 use crate::app::{App, DetailsState, InputMode, ListState, LogKind, LogLine, Tab, TICK_MS};
-use crate::domain::{Feed, Mode, Video};
+use crate::domain::{Feed, Mode, Quality, Video};
 use crate::look::{Layout, Theme};
 use crate::thumbs::Thumbnail;
 use ratatui::Frame;
@@ -229,9 +229,48 @@ pub fn draw(f: &mut Frame, app: &App, view: &mut View) {
 
     let ticker = (layout == Layout::Ticker).then(|| log.last()).flatten();
     draw_bar(f, bar, app, view.frame, th, ticker);
+    if app.input_mode() == InputMode::Quality {
+        draw_quality(f, app, th);
+    }
     if app.help_open() {
         draw_help(f, th);
     }
+}
+
+/// The Quality picker: the four heights, the current one marked, and a note
+/// on heights the playing Video cannot reach.
+fn draw_quality(f: &mut Frame, app: &App, th: &Palette) {
+    let tops_out = app.playing_tops_out();
+    let lines: Vec<Line> = Quality::ALL
+        .iter()
+        .enumerate()
+        .map(|(i, q)| {
+            let here = i == app.quality_cursor();
+            let cursor = if here { th.cursor.to_string() } else { " ".repeat(th.cursor.chars().count()) };
+            let mark = if *q == app.quality() { "●" } else { " " };
+            let mut spans = vec![Span::raw(format!("{cursor}{mark} {:>5}", q.name()))];
+            if let Some(top) = tops_out.filter(|t| *t < q.height()) {
+                spans.push(Span::styled(format!("  this Video tops out at {top}p"), th.dim()));
+            }
+            let line = Line::from(spans);
+            if here { line.style(Style::new().bg(th.select_bg).bold()) } else { line }
+        })
+        .collect();
+    let w = 44.min(f.area().width.saturating_sub(4));
+    let h = (lines.len() as u16 + 2).min(f.area().height.saturating_sub(2));
+    let area = Rect {
+        x: (f.area().width.saturating_sub(w)) / 2,
+        y: (f.area().height.saturating_sub(h)) / 2,
+        width: w,
+        height: h,
+    };
+    f.render_widget(Clear, area);
+    f.render_widget(
+        Paragraph::new(lines)
+            .style(th.base())
+            .block(th.block(" Quality · Enter pick · Esc close ").add_modifier(Modifier::BOLD)),
+        area,
+    );
 }
 
 fn draw_left(f: &mut Frame, area: Rect, app: &App, view: &View, th: &Palette, wide: bool) {
@@ -292,7 +331,7 @@ fn draw_list(f: &mut Frame, area: Rect, app: &App, frame: u64, th: &Palette, wid
     let inner = block.inner(area);
     f.render_widget(block, area);
 
-    let typing = app.input_mode() != InputMode::Normal;
+    let typing = matches!(app.input_mode(), InputMode::Filter | InputMode::Search);
     let [rows_area, input_area] =
         Split::vertical([Constraint::Min(1), Constraint::Length(if typing { 1 } else { 0 })]).areas(inner);
 
@@ -612,6 +651,7 @@ fn draw_help(f: &mut Frame, th: &Palette) {
         ("Channel", "c open the selected Video's Channel"),
         ("Links", "o open in browser · y copy link"),
         ("Look", "T next Theme · L next Layout (remembered)"),
+        ("Quality", "Q pick the picture height (remembered)"),
         ("Other", "r reload · ? help · q quit (Players keep playing)"),
     ];
     let w = 72.min(f.area().width.saturating_sub(4));

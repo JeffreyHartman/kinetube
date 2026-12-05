@@ -244,7 +244,7 @@ fn a_new_search_replaces_the_old_results() {
 // ---- Prefetch, play, Queue, Players ----------------------------------------
 
 use kinetube::app::{DetailsState, PlayerId};
-use kinetube::domain::{Details, Mode, Resolved};
+use kinetube::domain::{Details, Mode, Quality, Resolved, WatchStream};
 use kinetube::player::Status;
 
 const P1: PlayerId = PlayerId(1);
@@ -253,7 +253,11 @@ const P2: PlayerId = PlayerId(2);
 fn resolved(id: &str) -> Resolved {
     Resolved {
         details: Details { description: format!("about {id}"), ..Default::default() },
-        watch: Some(format!("https://stream.test/{id}/watch")),
+        // 1080p is the Stream `stream(id, Watch)` names; 720p is `watch720`.
+        watch: vec![
+            WatchStream { height: 1080, url: format!("https://stream.test/{id}/watch") },
+            WatchStream { height: 720, url: format!("https://stream.test/{id}/watch720") },
+        ],
         listen: Some(format!("https://stream.test/{id}/listen")),
     }
 }
@@ -518,7 +522,7 @@ fn a_video_without_a_playable_stream_says_so() {
     let mut app = home_loaded();
     app.update(Msg::Resolved {
         id: "a1".into(),
-        result: Ok(Resolved { watch: None, ..resolved("a1") }),
+        result: Ok(Resolved { watch: vec![], ..resolved("a1") }),
     });
     assert_eq!(key(&mut app, Key::Enter), vec![]);
     assert!(app.message().unwrap().contains("no playable"));
@@ -1271,4 +1275,127 @@ fn the_log_keeps_only_the_newest_lines() {
     }
     assert_eq!(app.log().len(), LOG_LINES);
     assert_eq!(app.log().first().unwrap().text, "line 5");
+}
+
+// ---- Quality --------------------------------------------------------------
+
+fn load_720_at(player: PlayerId, id: &str, title: &str, start: Option<f64>) -> Effect {
+    Effect::Load {
+        player,
+        stream: format!("https://stream.test/{id}/watch720"),
+        title: title.into(),
+        mode: Mode::Watch,
+        start,
+    }
+}
+
+/// Open the Quality picker and pick 720p, one row below 1080p.
+fn pick_720(app: &mut App) -> Vec<Effect> {
+    press(app, "Qj");
+    key(app, Key::Enter)
+}
+
+#[test]
+fn q_opens_the_quality_picker_on_the_current_quality() {
+    let mut app = home_loaded();
+    assert_eq!(app.quality(), Quality::P1080, "Quality starts at 1080p");
+    assert_eq!(press(&mut app, "Q"), vec![]);
+    assert_eq!(app.input_mode(), InputMode::Quality);
+    assert_eq!(app.quality_cursor(), 0);
+    press(&mut app, "jjj");
+    assert_eq!(app.quality_cursor(), 3, "360p");
+    press(&mut app, "jk");
+    assert_eq!(app.quality_cursor(), 2);
+}
+
+#[test]
+fn esc_closes_the_picker_with_no_change() {
+    let mut app = playing_a1();
+    press(&mut app, "Qj");
+    assert_eq!(key(&mut app, Key::Esc), vec![]);
+    assert_eq!(app.input_mode(), InputMode::Normal);
+    assert_eq!(app.quality(), Quality::P1080);
+}
+
+#[test]
+fn picking_a_quality_saves_it_and_restarts_the_active_video_where_it_is() {
+    let mut app = playing_a1();
+    at(&mut app, P1, "a1", Mode::Watch, 42.0);
+    let fx = pick_720(&mut app);
+    assert_eq!(
+        fx,
+        vec![Effect::SaveQuality(Quality::P720), load_720_at(P1, "a1", "Lofi beats to study to", Some(42.0))]
+    );
+    assert_eq!(app.input_mode(), InputMode::Normal);
+    assert_eq!(app.quality(), Quality::P720);
+}
+
+#[test]
+fn picking_a_quality_with_nothing_playing_only_saves_it() {
+    let mut app = home_loaded();
+    assert_eq!(pick_720(&mut app), vec![Effect::SaveQuality(Quality::P720)]);
+}
+
+#[test]
+fn a_listen_video_does_not_restart_for_a_new_quality() {
+    let mut app = home_loaded();
+    resolve_ok(&mut app, "a1");
+    press(&mut app, "l");
+    at(&mut app, P1, "a1", Mode::Listen, 42.0);
+    assert_eq!(pick_720(&mut app), vec![Effect::SaveQuality(Quality::P720)]);
+}
+
+#[test]
+fn a_later_queue_video_plays_in_the_new_quality() {
+    let mut app = home_loaded();
+    resolve_ok(&mut app, "a1");
+    resolve_ok(&mut app, "b2");
+    press(&mut app, "a"); // the Queue starts on a1 at 1080p
+    press(&mut app, "ja");
+    pick_720(&mut app);
+    // a1 restarted at 720p, so its end comes for the 720p Stream.
+    let fx = app.update(Msg::PlayerStatus {
+        player: P1,
+        result: Ok(Status {
+            stream: Some("https://stream.test/a1/watch720".into()),
+            ended: true,
+            ..Default::default()
+        }),
+    });
+    assert_eq!(no_saves(fx), vec![load_720_at(P1, "b2", "Rainy jazz cafe", None)]);
+}
+
+#[test]
+fn a_saved_quality_is_used_from_the_start() {
+    let (mut app, _) = App::with_saved(Saved { quality: Quality::P720, ..Default::default() });
+    app.update(Msg::FeedLoaded { feed: Feed::Home, result: Ok(three()) });
+    resolve_ok(&mut app, "a1");
+    let fx = key(&mut app, Key::Enter);
+    assert_eq!(
+        fx,
+        vec![Effect::StartPlayer {
+            player: P1,
+            stream: "https://stream.test/a1/watch720".into(),
+            title: "Lofi beats to study to".into(),
+            mode: Mode::Watch,
+            start: None,
+        }]
+    );
+    press(&mut app, "Q");
+    assert_eq!(app.quality_cursor(), 1, "the picker opens on 720p");
+}
+
+#[test]
+fn the_picker_knows_how_tall_the_playing_video_goes() {
+    let mut app = home_loaded();
+    assert_eq!(app.playing_tops_out(), None, "nothing plays");
+    app.update(Msg::Resolved {
+        id: "a1".into(),
+        result: Ok(Resolved {
+            watch: vec![WatchStream { height: 480, url: "https://stream.test/a1/watch480".into() }],
+            ..resolved("a1")
+        }),
+    });
+    key(&mut app, Key::Enter);
+    assert_eq!(app.playing_tops_out(), Some(480));
 }

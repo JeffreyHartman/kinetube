@@ -4,7 +4,7 @@
 //! more `Msg`s. Terms follow GLOSSARY.md.
 
 use crate::look::Look;
-use crate::domain::{Details, Feed, Mode, Resolved, Video};
+use crate::domain::{Details, Feed, Mode, Quality, Resolved, Video};
 use crate::player::Status;
 use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
 use nucleo_matcher::{Config, Matcher, Utf32Str};
@@ -107,6 +107,8 @@ pub enum Effect {
     SaveLook(Look),
     /// Remember the Queue for the next run. Sent after every Queue change.
     SaveQueue(Vec<QueueEntry>),
+    /// Remember the Quality for the next run.
+    SaveQuality(Quality),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -150,6 +152,8 @@ pub enum InputMode {
     Search,
     /// "Clear the Queue? (y/n)": `y` clears it, any other key does not.
     ClearQueue,
+    /// The Quality picker: `j`/`k` move, Enter picks, Esc closes.
+    Quality,
 }
 
 /// Loading state of a tab's Feed.
@@ -275,6 +279,8 @@ struct PlayerSlot {
     /// A poll was sent and has not answered. Polls wait for it, so a slow
     /// Player never builds a backlog in front of Queue additions.
     polling: bool,
+    /// The Video, Mode and Stream kinetube last sent to this Player.
+    loaded: Option<(Video, Mode, String)>,
 }
 
 /// State an earlier run saved, given to the App at startup.
@@ -282,6 +288,7 @@ struct PlayerSlot {
 pub struct Saved {
     pub look: Look,
     pub queue: Vec<QueueEntry>,
+    pub quality: Quality,
 }
 
 pub struct App {
@@ -297,6 +304,9 @@ pub struct App {
     help: bool,
     quit: bool,
     look: Look,
+    quality: Quality,
+    /// The highlighted row of the Quality picker, an index into `Quality::ALL`.
+    quality_cursor: usize,
     log: Vec<LogLine>,
 
     ticks: u64,
@@ -344,7 +354,7 @@ impl App {
     /// Start with the Look and Queue saved by an earlier run. The Queue
     /// waits on the Queue tab; it does not start playing.
     pub fn with_saved(saved: Saved) -> (App, Vec<Effect>) {
-        let Saved { look, queue } = saved;
+        let Saved { look, queue, quality } = saved;
         let lists = Tab::ALL
             .iter()
             .map(|t| {
@@ -366,6 +376,8 @@ impl App {
             help: false,
             quit: false,
             look,
+            quality,
+            quality_cursor: 0,
             log: vec![],
             ticks: 0,
             rest_ticks: 0,
@@ -498,6 +510,23 @@ impl App {
         self.look
     }
 
+    pub fn quality(&self) -> Quality {
+        self.quality
+    }
+
+    /// The highlighted row of the Quality picker, an index into `Quality::ALL`.
+    pub fn quality_cursor(&self) -> usize {
+        self.quality_cursor
+    }
+
+    /// The tallest Watch height of the Video on the Active Player, so the
+    /// picker can note Qualities it cannot reach.
+    pub fn playing_tops_out(&self) -> Option<u32> {
+        let slot = self.players.iter().find(|p| Some(p.id) == self.active)?;
+        let (video, _, _) = slot.loaded.as_ref()?;
+        self.resolved.get(&video.id)?.0.tallest()
+    }
+
     pub fn log(&self) -> &[LogLine] {
         &self.log
     }
@@ -593,6 +622,7 @@ impl App {
                 }
                 vec![]
             }
+            InputMode::Quality => self.on_quality_key(key),
         }
     }
 
@@ -605,6 +635,11 @@ impl App {
             }
             Key::Char('?') => {
                 self.help = true;
+                vec![]
+            }
+            Key::Char('Q') => {
+                self.mode = InputMode::Quality;
+                self.quality_cursor = Quality::ALL.iter().position(|q| *q == self.quality).unwrap_or(0);
                 vec![]
             }
             Key::Char('T') => {
@@ -1040,7 +1075,7 @@ impl App {
     /// Send a Video with a fresh Stream to a Player, starting at `start`
     /// seconds if given.
     fn send(&mut self, video: &Video, mode: Mode, target: Target, start: Option<f64>) -> Vec<Effect> {
-        let Some(stream) = self.fresh(&video.id).and_then(|r| r.stream(mode)) else {
+        let Some(stream) = self.fresh(&video.id).and_then(|r| r.stream(mode, self.quality)) else {
             self.message = Some(format!("“{}” has no playable stream", video.title));
             return vec![];
         };
@@ -1053,13 +1088,66 @@ impl App {
             _ => {
                 let player = PlayerId(self.next_player);
                 self.next_player += 1;
-                self.players.push(PlayerSlot { id: player, status: None, polling: false });
+                self.players.push(PlayerSlot { id: player, status: None, polling: false, loaded: None });
                 self.active = Some(player);
                 vec![Effect::StartPlayer { player, stream: stream.clone(), title, mode, start }]
             }
         };
+        if let Some(slot) = self.players.iter_mut().find(|p| Some(p.id) == self.active) {
+            slot.loaded = Some((video.clone(), mode, stream.clone()));
+        }
         self.sent = self.active.map(|p| (p, stream));
         fx
+    }
+
+    // ---- Quality ------------------------------------------------------------
+
+    fn on_quality_key(&mut self, key: Key) -> Vec<Effect> {
+        let last = Quality::ALL.len() - 1;
+        match key {
+            Key::Char('j') | Key::Down => self.quality_cursor = (self.quality_cursor + 1).min(last),
+            Key::Char('k') | Key::Up => self.quality_cursor = self.quality_cursor.saturating_sub(1),
+            Key::Esc => self.mode = InputMode::Normal,
+            Key::Enter => {
+                self.mode = InputMode::Normal;
+                self.quality = Quality::ALL[self.quality_cursor];
+                self.message = Some(format!("Quality: {}", self.quality.name()));
+                let mut fx = vec![Effect::SaveQuality(self.quality)];
+                fx.extend(self.restart_in_quality());
+                return fx;
+            }
+            _ => {}
+        }
+        vec![]
+    }
+
+    /// The Watch Video on the Active Player starts again where it is, in
+    /// the Stream for the current Quality. Other Players pick the Quality up
+    /// with their next Video.
+    fn restart_in_quality(&mut self) -> Vec<Effect> {
+        let Some(slot) = self.players.iter().find(|p| Some(p.id) == self.active) else { return vec![] };
+        let Some((video, Mode::Watch, old)) = slot.loaded.clone() else { return vec![] };
+        let status = slot.status.as_ref().filter(|s| s.stream.as_ref() == Some(&old));
+        if status.is_some_and(|s| s.ended) {
+            return vec![];
+        }
+        let position = status.and_then(|s| s.position);
+        let Some(stream) = self.fresh(&video.id).and_then(|r| r.stream(Mode::Watch, self.quality)) else {
+            self.message = Some(format!("Quality: {} from the next Video", self.quality.name()));
+            return vec![];
+        };
+        if stream == old {
+            return vec![];
+        }
+        let (player, stream) = (slot.id, stream.to_string());
+        if self.sent.as_ref().is_some_and(|(p, _)| *p == player) {
+            self.sent = Some((player, stream.clone()));
+        }
+        let title = video.title.clone();
+        if let Some(slot) = self.players.iter_mut().find(|p| p.id == player) {
+            slot.loaded = Some((video, Mode::Watch, stream.clone()));
+        }
+        vec![Effect::Load { player, stream, title, mode: Mode::Watch, start: position }]
     }
 
     // ---- the Queue ----------------------------------------------------------

@@ -71,3 +71,20 @@ fn a_damaged_line_drops_only_that_entry() {
     let text = format!("Watch\ta1\tnot-a-number\n{}", saved::queue_text(std::slice::from_ref(&good)));
     assert_eq!(saved::parse_queue(&text), vec![good]);
 }
+
+#[test]
+fn a_saved_quality_reads_back_the_same() {
+    use kinetube::domain::Quality;
+    for q in Quality::ALL {
+        assert_eq!(saved::parse_quality(&saved::quality_text(q)), q);
+    }
+    assert_eq!(saved::quality_text(Quality::P720), "quality = 720p\n");
+}
+
+#[test]
+fn a_missing_or_damaged_quality_file_reads_as_1080p() {
+    use kinetube::domain::Quality;
+    assert_eq!(saved::parse_quality(""), Quality::P1080);
+    assert_eq!(saved::parse_quality("quality = 4k\n"), Quality::P1080);
+    assert_eq!(saved::parse_quality("\u{0}garbage"), Quality::P1080);
+}
