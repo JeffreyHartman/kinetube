@@ -14,15 +14,19 @@
 
 **Mode**: how a Video plays. **Watch** plays video and audio. **Listen** plays audio only.
 
+**Quality**: the tallest picture kinetube asks for in Watch, such as 1080p or 720p. One Quality covers every Player, and kinetube remembers it between runs. If a Video tops out lower, kinetube plays the tallest picture the Video has.
+
 **Stream**: the playable address of a Video in one Mode. A Stream expires after a few hours.
 
 **Prefetch**: looking up a Video's Streams while it is highlighted, before play is pressed, so playback starts without waiting. A Prefetch starts once the cursor rests on a Video. It is cancelled when the cursor rests on another Video, unless a play is waiting for it.
 
-**Player**: one open video player window that kinetube controls. There can be several.
+**Player**: one video player that kinetube controls: a window on this computer, or a TV. There can be several. A Player plays one Video at a time and keeps no list of its own. Closing a Player loses nothing.
+
+**TV Player**: a Player on a TV on the home network. When kinetube quits, the TV finishes the Video it is on and plays nothing after it.
 
 **Active Player**: the Player that play, Queue and transport commands go to. The most recently started Player becomes the Active Player.
 
-**Queue**: the ordered list of Videos in a Player. When one Video ends, the next one starts. Each Player has its own Queue. Not a YouTube playlist: a Queue exists only while its Player is open.
+**Queue**: the ordered list of Videos still to watch. kinetube has one Queue, kept between runs. Starting the Queue plays it on the Active Player, and when one Video ends, the next one starts. A Video leaves the Queue when it ends or is skipped. A half-watched Video resumes where it stopped. Playing a Video right away does not change the Queue; when that Video ends, the Queue continues if it was playing. Not a YouTube playlist.
 
 **Now Playing**: the Video the Active Player is on, with its position, length and paused state.
 
