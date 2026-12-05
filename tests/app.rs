@@ -1787,6 +1787,65 @@ fn the_queue_goes_on_on_the_new_tv() {
     assert_eq!(no_saves(ended(&mut app, P2, "b2", Mode::Watch)), vec![load(P2, "c3", "Synthwave for coding", Mode::Watch)]);
 }
 
+/// The Queue plays b2 on the Living Room TV, with c3 after it, and the TV
+/// list is open on the Bedroom TV after `FOUR_HOURS`: every Stream is old.
+fn old_streams_and_the_bedroom_tv_picked() -> (App, Vec<Effect>) {
+    let mut app = tv_playing();
+    press(&mut app, "jaja5");
+    key(&mut app, Key::Enter); // the Queue plays b2
+    tick(&mut app, FOUR_HOURS);
+    at(&mut app, P1, "b2", Mode::Watch, 42.0);
+    press(&mut app, "t");
+    app.update(Msg::TvsFound(three_rokus()));
+    press(&mut app, "j");
+    let fx = key(&mut app, Key::Enter);
+    (app, fx)
+}
+
+#[test]
+fn switching_tvs_on_an_old_stream_looks_it_up_first_and_the_old_tv_plays_on() {
+    let (mut app, fx) = old_streams_and_the_bedroom_tv_picked();
+    assert_eq!(fx, vec![Effect::SaveTv(bedroom()), Effect::Resolve("b2".into())]);
+    assert_eq!(app.active_player(), Some(P1), "the old TV plays on during the lookup");
+    assert_eq!(app.queue_playing_row(), Some(0));
+    at(&mut app, P1, "b2", Mode::Watch, 50.0);
+    let start = Effect::StartTvPlayer {
+        player: P2,
+        tv: bedroom(),
+        stream: stream("b2", Mode::Watch),
+        title: "Rainy jazz cafe".into(),
+        start: Some(50.0),
+    };
+    assert_eq!(
+        no_saves(resolve_ok(&mut app, "b2")),
+        vec![Effect::Stop(P1), Effect::ForgetPlayer(P1), start],
+        "the Video continues on the new TV where it has got to"
+    );
+    assert_eq!(app.active_player(), Some(P2));
+}
+
+#[test]
+fn the_queue_goes_on_after_a_switch_that_waited_for_a_stream() {
+    let (mut app, _) = old_streams_and_the_bedroom_tv_picked();
+    resolve_ok(&mut app, "b2");
+    app.update(Msg::PlayerStarted { player: P2, result: Ok(()) });
+    assert_eq!(app.queue_playing_row(), Some(0));
+    assert_eq!(resolves(ended(&mut app, P2, "b2", Mode::Watch)), vec![Effect::Resolve("c3".into())]);
+    assert_eq!(resolve_ok(&mut app, "c3"), vec![load(P2, "c3", "Synthwave for coding", Mode::Watch)]);
+}
+
+#[test]
+fn a_failed_lookup_for_a_tv_switch_leaves_the_old_tv_playing() {
+    let (mut app, _) = old_streams_and_the_bedroom_tv_picked();
+    let fx = app.update(Msg::Resolved { id: "b2".into(), result: Err("Video unavailable".into()) });
+    assert_eq!(fx, vec![]);
+    assert!(app.message().unwrap().contains("Video unavailable"));
+    assert_eq!(app.active_player(), Some(P1));
+    assert_eq!(app.queue_playing_row(), Some(0), "the Queue still plays on the old TV");
+    press(&mut app, "j");
+    assert_eq!(no_saves(press(&mut app, "a")), vec![], "a adds to the playing Queue");
+}
+
 #[test]
 fn picking_the_tv_that_plays_now_changes_nothing() {
     let mut app = tv_playing();

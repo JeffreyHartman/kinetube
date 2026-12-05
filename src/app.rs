@@ -342,6 +342,14 @@ struct QualityRestart {
     video_id: String,
 }
 
+/// A switch to another TV, waiting for a fresh Stream of the Video the old
+/// TV Player `player` is on.
+#[derive(Debug, Clone)]
+struct TvMove {
+    player: PlayerId,
+    video_id: String,
+}
+
 /// A TV play that waits for the TV:for a scan of the network, or for a
 /// TV Player to start.
 #[derive(Debug, Clone)]
@@ -410,6 +418,8 @@ pub struct App {
     queue_waits_for: Option<String>,
     /// A Quality change waits for a fresh Stream before its restart.
     quality_restart: Option<QualityRestart>,
+    /// A switch to another TV waits for a fresh Stream.
+    tv_move: Option<TvMove>,
     /// The Player and Stream of the Video kinetube last sent. Its end moves
     /// the Queue on.
     last_sent: Option<SentStream>,
@@ -481,6 +491,7 @@ impl App {
             playing: Playing::Nothing,
             queue_waits_for: None,
             quality_restart: None,
+            tv_move: None,
             last_sent: None,
             players: vec![],
             active: None,
@@ -602,6 +613,7 @@ impl App {
         self.pending_now.len()
             + usize::from(self.queue_waits_for.is_some())
             + usize::from(self.quality_restart.is_some())
+            + usize::from(self.tv_move.is_some())
     }
 
     pub fn look(&self) -> Look {
@@ -1126,6 +1138,7 @@ impl App {
         self.pending_now.iter().any(|p| p.video.id == id)
             || self.queue_waits_for.as_deref() == Some(id)
             || self.quality_restart.as_ref().is_some_and(|r| r.video_id == id)
+            || self.tv_move.as_ref().is_some_and(|m| m.video_id == id)
     }
 
     fn fresh(&self, id: &str) -> Option<&Resolved> {
@@ -1191,6 +1204,9 @@ impl App {
         }
         if let Some(r) = restart.filter(|_| self.fresh(&id).is_some()) {
             fx.extend(self.restart_in_quality_on(r.player));
+        }
+        if let Some(m) = self.tv_move.take_if(|m| m.video_id == id).filter(|_| self.fresh(&id).is_some()) {
+            fx.extend(self.move_to_saved_tv(m.player));
         }
         if self.waiting() == 0 && self.message.as_deref() == Some("Finding stream…") {
             self.message = None;
@@ -1614,32 +1630,50 @@ impl App {
         self.write_log(LogKind::Ok, format!("TV: {name} at {}", tv.address));
         self.saved_tv = Some(tv.clone());
         let mut fx = vec![Effect::SaveTv(tv)];
-        let Some(old) = self.tv_player() else { return fx };
-        let slot = self.players.iter().find(|p| p.id == old).expect("tv_player is a slot");
-        let loaded = slot.loaded.clone();
-        let status = slot.status.clone().filter(|s| s.stream.as_ref() == loaded.as_ref().map(|l| &l.stream));
-        fx.extend([Effect::Stop(old), Effect::ForgetPlayer(old)]);
-        self.players.retain(|p| p.id != old);
-        self.tv_wait = None;
-        let Some(Loaded { video, .. }) = loaded.filter(|_| !status.as_ref().is_some_and(|s| s.ended)) else {
-            if self.active == Some(old) {
-                self.active = self.players.last().map(|p| p.id);
-            }
-            return fx;
+        if let Some(old) = self.tv_player() {
+            fx.extend(self.move_to_saved_tv(old));
+        }
+        fx
+    }
+
+    /// A new TV Player on the saved TV takes over from the TV Player `old`
+    /// and continues its Video at the position it has reached. The Queue,
+    /// if that Video is the Queue's, goes on there. An old Stream is looked
+    /// up first, and `old` plays on until it arrives.
+    fn move_to_saved_tv(&mut self, old: PlayerId) -> Vec<Effect> {
+        let Some(slot) = self.players.iter().find(|p| p.id == old) else { return vec![] };
+        let (video, start) = (slot.loaded.as_ref().filter(|_| !slot.loaded_ended()).map(|l| l.video.clone()), slot.position());
+        let Some(video) = video else { return self.retire_tv_player(old) };
+        let Some(fresh) = self.fresh(&video.id) else {
+            self.tv_move = Some(TvMove { player: old, video_id: video.id.clone() });
+            self.message = Some("Finding stream…".into());
+            return self.lookup(video.id);
         };
+        if fresh.stream(Mode::Watch, self.quality).is_none() {
+            self.message = Some(format!("“{}” has no playable stream", video.title));
+            return vec![];
+        }
         let sent_elsewhere = self.last_sent.clone().filter(|l| l.player != old);
-        let start = status.and_then(|s| s.position);
+        let mut fx = self.retire_tv_player(old);
         let started = self.send(&video, Mode::Watch, Target::TvPlayer, start);
         if sent_elsewhere.is_some() {
             self.last_sent = sent_elsewhere;
         }
         if let Some(Effect::StartTvPlayer { player, .. }) = started.first() {
             self.tv_wait = Some(TvWait { video, player: Some(*player), scanned: true, prefer: None });
-        } else if self.active == Some(old) {
-            self.active = self.players.last().map(|p| p.id);
         }
         fx.extend(started);
         fx
+    }
+
+    /// Stop the TV Player `old` and forget it.
+    fn retire_tv_player(&mut self, old: PlayerId) -> Vec<Effect> {
+        self.players.retain(|p| p.id != old);
+        if self.active == Some(old) {
+            self.active = self.players.last().map(|p| p.id);
+        }
+        self.tv_wait = None;
+        vec![Effect::Stop(old), Effect::ForgetPlayer(old)]
     }
 
     fn to_active(&self, f: impl FnOnce(PlayerId) -> Effect) -> Vec<Effect> {
