@@ -331,7 +331,15 @@ struct SentStream {
     stream: String,
 }
 
-/// A TV play that waits for the TV: for a scan of the network, or for a
+/// A restart in a new Quality, waiting for a fresh Stream of the Video
+/// `player` is on.
+#[derive(Debug, Clone)]
+struct QualityRestart {
+    player: PlayerId,
+    video_id: String,
+}
+
+/// A TV play that waits for the TV:for a scan of the network, or for a
 /// TV Player to start.
 #[derive(Debug, Clone)]
 struct TvWait {
@@ -397,6 +405,8 @@ pub struct App {
     playing: Playing,
     /// The Queue waits for this Video's Stream before it plays.
     queue_waits_for: Option<String>,
+    /// A Quality change waits for a fresh Stream before its restart.
+    quality_restart: Option<QualityRestart>,
     /// The Player and Stream of the Video kinetube last sent. Its end moves
     /// the Queue on.
     last_sent: Option<SentStream>,
@@ -467,6 +477,7 @@ impl App {
             queue_row: 0,
             playing: Playing::Nothing,
             queue_waits_for: None,
+            quality_restart: None,
             last_sent: None,
             players: vec![],
             active: None,
@@ -585,7 +596,9 @@ impl App {
 
     /// Number of plays waiting on a Stream lookup.
     pub fn waiting(&self) -> usize {
-        self.pending_now.len() + usize::from(self.queue_waits_for.is_some())
+        self.pending_now.len()
+            + usize::from(self.queue_waits_for.is_some())
+            + usize::from(self.quality_restart.is_some())
     }
 
     pub fn look(&self) -> Look {
@@ -1109,7 +1122,9 @@ impl App {
     }
 
     fn play_waits_for(&self, id: &str) -> bool {
-        self.pending_now.iter().any(|p| p.video.id == id) || self.queue_waits_for.as_deref() == Some(id)
+        self.pending_now.iter().any(|p| p.video.id == id)
+            || self.queue_waits_for.as_deref() == Some(id)
+            || self.quality_restart.as_ref().is_some_and(|r| r.video_id == id)
     }
 
     fn fresh(&self, id: &str) -> Option<&Resolved> {
@@ -1163,6 +1178,7 @@ impl App {
                 }
             }
         }
+        let restart = self.quality_restart.take_if(|r| r.video_id == id);
         let mut fx = vec![];
         let now: Vec<Pending> = self.pending_now.iter().filter(|p| p.video.id == id).cloned().collect();
         self.pending_now.retain(|p| p.video.id != id);
@@ -1171,6 +1187,9 @@ impl App {
         }
         if queue_waited && self.queue_waits_for.is_some() {
             fx.extend(self.play_queue());
+        }
+        if let Some(r) = restart.filter(|_| self.fresh(&id).is_some()) {
+            fx.extend(self.restart_in_quality_on(r.player));
         }
         if self.waiting() == 0 && self.message.as_deref() == Some("Finding stream…") {
             self.message = None;
@@ -1266,20 +1285,32 @@ impl App {
     /// the Stream for the current Quality. Other Players pick the Quality up
     /// with their next Video.
     fn restart_in_quality(&mut self) -> Vec<Effect> {
-        let Some(slot) = self.players.iter().find(|p| Some(p.id) == self.active) else { return vec![] };
+        match self.active {
+            Some(player) => self.restart_in_quality_on(player),
+            None => vec![],
+        }
+    }
+
+    /// Restart `player`'s Watch Video where it is, in the current Quality.
+    /// A Stream too old to play is looked up first, and the restart happens
+    /// when it arrives, at the position the Video has reached by then.
+    fn restart_in_quality_on(&mut self, player: PlayerId) -> Vec<Effect> {
+        let Some(slot) = self.players.iter().find(|p| p.id == player) else { return vec![] };
         let Some(Loaded { video, mode: Mode::Watch, stream: old, .. }) = slot.loaded.clone() else { return vec![] };
         if slot.loaded_ended() {
             return vec![];
         }
         let position = slot.position();
-        let Some(stream) = self.fresh(&video.id).and_then(|r| r.stream(Mode::Watch, self.quality)) else {
-            self.message = Some(format!("Quality: {} from the next Video", self.quality.name()));
-            return vec![];
+        let Some(fresh) = self.fresh(&video.id) else {
+            self.quality_restart = Some(QualityRestart { player, video_id: video.id.clone() });
+            self.message = Some("Finding stream…".into());
+            return self.lookup(video.id);
         };
+        let Some(stream) = fresh.stream(Mode::Watch, self.quality) else { return vec![] };
         if stream == old {
             return vec![];
         }
-        let (player, stream) = (slot.id, stream.to_string());
+        let stream = stream.to_string();
         if let Some(sent) = self.last_sent.as_mut().filter(|l| l.player == player) {
             sent.stream = stream.clone();
         }

@@ -1414,6 +1414,19 @@ fn a_quality_change_right_after_a_resume_starts_at_the_resume_position() {
     );
 }
 
+/// More than 4 hours of Ticks: every Stream looked up so far is too old.
+const FOUR_HOURS: usize = 4 * 60 * 60 * 10 + 1;
+
+#[test]
+fn a_quality_change_on_an_old_stream_looks_it_up_then_restarts_where_the_video_is() {
+    let mut app = playing_a1();
+    tick(&mut app, FOUR_HOURS);
+    at(&mut app, P1, "a1", Mode::Watch, 42.0);
+    assert_eq!(pick_720(&mut app), vec![Effect::SaveQuality(Quality::P720), Effect::Resolve("a1".into())]);
+    at(&mut app, P1, "a1", Mode::Watch, 50.0); // the Video plays on during the lookup
+    assert_eq!(resolve_ok(&mut app, "a1"), vec![load_720_at(P1, "a1", "Lofi beats to study to", Some(50.0))]);
+}
+
 #[test]
 fn picking_a_quality_with_nothing_playing_only_saves_it() {
     let mut app = home_loaded();
