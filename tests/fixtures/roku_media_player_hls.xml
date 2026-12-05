@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<player error="false" state="play">
+	<plugin bandwidth="63412345 bps" id="dev" name="kinetube"/>
+	<format audio="aac_adts" captions="none" container="hls" drm="none" video="mpeg4_10b" video_res="1280x720"/>
+	<buffering current="1000" max="1000" target="0"/>
+	<new_stream speed="128000 bps"/>
+	<position>83456 ms</position>
+	<duration>3725000 ms</duration>
+	<is_live>false</is_live>
+	<runtime>3725000 ms</runtime>
+	<stream_segment bitrate="128000" media_sequence="17" segment_type="mux" time="80080" width="0"/>
+</player>

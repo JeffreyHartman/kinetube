@@ -81,3 +81,13 @@ impl Resolved {
         }
     }
 }
+
+/// The TV that TV Players play on: a Roku with the kinetube app, as saved
+/// between runs. Its address can change when the router hands out a new
+/// one; the serial number says it is still the same TV.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Tv {
+    /// ECP host and port, such as `192.168.1.172:8060`.
+    pub address: String,
+    pub serial: String,
+}

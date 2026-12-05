@@ -25,6 +25,10 @@ pub struct Status {
     pub stream: Option<String>,
     /// The Video reached its end. The Player waits on its last frame.
     pub ended: bool,
+    /// The Player is open but plays nothing: the TV's kinetube app exited
+    /// (Home or Back on the remote). `stream` is the one it stopped on. The
+    /// next play starts the app again.
+    pub stopped: bool,
 }
 
 /// Controls one Player through its IPC socket. Cheap to clone; each call opens
@@ -150,7 +154,7 @@ impl Ipc {
         let paused = c.property("pause").await?.and_then(|v| v.as_bool()).unwrap_or(false);
         let stream = c.property("path").await?.and_then(|v| v.as_str().map(String::from));
         let ended = c.property("eof-reached").await?.and_then(|v| v.as_bool()).unwrap_or(false);
-        Ok(Status { title, position, duration, paused, stream, ended })
+        Ok(Status { title, position, duration, paused, stream, ended, stopped: false })
     }
 }
 
