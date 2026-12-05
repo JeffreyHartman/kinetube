@@ -25,6 +25,16 @@ impl Video {
     }
 }
 
+/// One Video in the Queue, the Mode it plays in, and where it resumes.
+#[derive(Debug, Clone, PartialEq)]
+pub struct QueueEntry {
+    pub video: Video,
+    pub mode: Mode,
+    /// Seconds into the Video where it stopped before its end. The next
+    /// start of the Queue on this entry starts there.
+    pub resume: Option<f64>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Feed {
     Home,

@@ -274,7 +274,7 @@ fn draw_tvs(f: &mut Frame, app: &App, th: &Palette) {
         let lines = vec![Line::from(Span::styled("  No Roku answered", th.dim()))];
         return draw_picker(f, th, 52, title, lines);
     }
-    let now = app.tv().map(|tv| &tv.serial);
+    let now = app.saved_tv().map(|tv| &tv.serial);
     let lines: Vec<Line> = found
         .iter()
         .enumerate()

@@ -15,8 +15,7 @@
 //! one without breaking an older file. `resume` is the seconds where a
 //! half-watched Video starts next time; empty or missing means the beginning.
 
-use crate::app::QueueEntry;
-use crate::domain::{Mode, Quality, Tv, Video};
+use crate::domain::{Mode, Quality, QueueEntry, Tv, Video};
 
 /// The Quality as saved text: `quality = 720p`.
 pub fn quality_text(quality: Quality) -> String {

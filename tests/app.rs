@@ -1083,7 +1083,8 @@ fn a_video_that_ended_or_was_skipped_leaves_no_position_behind() {
 
 // ---- the saved Queue, and clearing it --------------------------------------
 
-use kinetube::app::{QueueEntry, Saved};
+use kinetube::app::Saved;
+use kinetube::domain::QueueEntry;
 
 /// The Queue saves among `fx`, as the Video IDs each one saves.
 fn saves(fx: &[Effect]) -> Vec<Vec<String>> {
@@ -1606,7 +1607,7 @@ fn esc_closes_the_tv_list_and_changes_nothing() {
     press(&mut app, "j");
     assert_eq!(key(&mut app, Key::Esc), vec![]);
     assert_eq!(app.input_mode(), InputMode::Normal);
-    assert_eq!(app.tv(), Some(&living_room()));
+    assert_eq!(app.saved_tv(), Some(&living_room()));
     assert_eq!(app.active_player(), Some(P1));
 }
 
@@ -1620,7 +1621,7 @@ fn a_roku_without_the_app_cannot_be_picked() {
     assert_eq!(key(&mut app, Key::Enter), vec![]);
     assert_eq!(app.input_mode(), InputMode::Tvs, "the list stays open");
     assert_eq!(app.message(), Some("Roku Express: developer mode off"));
-    assert_eq!(app.tv(), Some(&living_room()));
+    assert_eq!(app.saved_tv(), Some(&living_room()));
 }
 
 #[test]
@@ -1639,7 +1640,7 @@ fn picking_another_tv_saves_it_and_continues_the_video_there() {
     };
     assert_eq!(key(&mut app, Key::Enter), vec![Effect::SaveTv(bedroom()), Effect::Stop(P1), start]);
     assert_eq!(app.input_mode(), InputMode::Normal);
-    assert_eq!(app.tv(), Some(&bedroom()));
+    assert_eq!(app.saved_tv(), Some(&bedroom()));
     assert_eq!(app.active_player(), Some(P2));
     assert_eq!(app.player_count(), (1, 1), "the old TV Player is gone");
 }

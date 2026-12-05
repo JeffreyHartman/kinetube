@@ -1,4 +1,4 @@
-use kinetube::app::QueueEntry;
+use kinetube::domain::QueueEntry;
 use kinetube::domain::{Mode, Video};
 use kinetube::saved;
 
