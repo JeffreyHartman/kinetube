@@ -154,6 +154,8 @@ async fn run(
                     for e in app.update(msg) {
                         rt.perform(e);
                     }
+                    // Saves are written synchronously in `perform`, so the
+                    // Queue saved on quit is on disk before this returns.
                     if app.should_quit() {
                         return Ok(());
                     }
@@ -163,7 +165,6 @@ async fn run(
                     dirty = true;
                 }
                 Input::Redraw => dirty = true,
-                Input::Quit => return Ok(()),
                 Input::Ignore => {}
             }
         }
@@ -175,7 +176,6 @@ enum Input {
     Msg(Msg),
     Thumbnail((String, Thumbnail)),
     Redraw,
-    Quit,
     Ignore,
 }
 
@@ -184,7 +184,8 @@ impl From<Event> for Input {
         match ev {
             Event::Key(k) if k.kind != KeyEventKind::Release => {
                 if k.code == KeyCode::Char('c') && k.modifiers.contains(KeyModifiers::CONTROL) {
-                    return Input::Quit;
+                    // Through the app, so the Queue is saved first.
+                    return Input::Msg(Msg::Quit);
                 }
                 map_key(k).map_or(Input::Ignore, |key| Input::Msg(Msg::Key(key)))
             }

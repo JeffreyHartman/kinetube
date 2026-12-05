@@ -1107,6 +1107,36 @@ fn a_video_that_ended_or_was_skipped_leaves_no_position_behind() {
 
 // ---- the saved Queue, and clearing it --------------------------------------
 
+#[test]
+fn quitting_saves_where_the_playing_queue_video_stopped() {
+    let mut app = all_resolved();
+    press(&mut app, "aja"); // the Queue: a1 (playing), b2
+    app.update(Msg::PlayerStarted { player: P1, result: Ok(()) });
+    at(&mut app, P1, "a1", Mode::Watch, 61.5);
+    let fx = press(&mut app, "q");
+    assert!(app.should_quit());
+    let saved: Vec<_> = fx
+        .iter()
+        .filter_map(|e| match e {
+            Effect::SaveQueue(q) => Some(q.iter().map(|e| e.resume).collect::<Vec<_>>()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(saved, vec![vec![Some(61.5), None]], "a1 resumes at 61.5 s on the next run");
+}
+
+#[test]
+fn ctrl_c_quits_and_saves_like_q() {
+    let mut app = all_resolved();
+    press(&mut app, "a");
+    app.update(Msg::PlayerStarted { player: P1, result: Ok(()) });
+    at(&mut app, P1, "a1", Mode::Watch, 61.5);
+    press(&mut app, "/"); // q would be typed into the Filter
+    let fx = app.update(Msg::Quit);
+    assert!(app.should_quit());
+    assert_eq!(saves(&fx), vec![vec!["a1".to_string()]]);
+}
+
 use kinetube::app::Saved;
 use kinetube::domain::QueueEntry;
 

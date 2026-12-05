@@ -57,6 +57,8 @@ pub enum Msg {
     Log { text: String, kind: LogKind },
     /// A scan of the home network finished: every Roku that answered.
     TvsFound(Vec<FoundTv>),
+    /// Quit kinetube, whatever the input mode (Ctrl-C).
+    Quit,
 }
 
 /// How a Log line is colored.
@@ -669,7 +671,16 @@ impl App {
                 vec![]
             }
             Msg::TvsFound(found) => self.on_tvs_found(found),
+            Msg::Quit => self.quit(),
         }
+    }
+
+    /// Quit. The Queue Video that plays keeps its position, so the next run
+    /// resumes it there; `update` then saves the Queue. Players play on.
+    fn quit(&mut self) -> Vec<Effect> {
+        self.keep_resume_position();
+        self.quit = true;
+        vec![]
     }
 
     fn write_log(&mut self, kind: LogKind, text: String) {
@@ -713,10 +724,7 @@ impl App {
     fn on_command(&mut self, key: Key) -> Vec<Effect> {
         let queue_tab = self.tab == Tab::Queue;
         match key {
-            Key::Char('q') => {
-                self.quit = true;
-                vec![]
-            }
+            Key::Char('q') => self.quit(),
             Key::Char('?') => {
                 self.help = true;
                 vec![]
