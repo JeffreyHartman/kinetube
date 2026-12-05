@@ -11,12 +11,14 @@ Use the domain words from `GLOSSARY.md` in code, tests and messages. Filter and 
 An Elm-style loop:
 
 - `src/app.rs` is all behavior and does no I/O. `App::update(Msg) -> Vec<Effect>`. Keys, timer ticks and finished lookups go in. Effects come out: "load this Feed", "start a Player", "seek".
-- `src/main.rs` is the runtime. It performs each `Effect` (spawns yt-dlp, downloads thumbnails, talks to Players) and sends results back as `Msg`s. Each Player has its own task with a command channel, so commands sent while it is starting wait their turn.
+- `src/main.rs` is the runtime. It performs each `Effect` (spawns yt-dlp, downloads thumbnails, talks to Players) and sends results back as `Msg`s. Each Player has its own task with a command channel, so commands sent while it is starting wait their turn. One `player_task` drives both kinds of Player through `Connection` (a window over mpv IPC, or a TV over ECP); `Effect::ForgetPlayer` drops its channel so the task ends.
+- `src/domain.rs` holds the domain types: Video, Feed, Mode, Quality, `QueueEntry`, the Streams of a lookup (`Resolved`), `Play` (what a Player is told to play), and the TV.
 - `src/ytdlp.rs` builds yt-dlp arguments, runs yt-dlp, and parses its JSON. `parse_resolved` chooses the Streams; see `docs/adr/0002`.
 - `src/watchpage.rs` gets Details from the watch page HTML in under a second, without the 7–15 s yt-dlp lookup.
 - `src/thumbs.rs` downloads thumbnails, picks the terminal image protocol (`thumbs::picker`), and draws iTerm2 thumbnails (`thumbs::Iterm2Image`).
 - `src/player.rs` launches Players and speaks the mpv JSON IPC protocol; see `docs/adr/0001`.
-- `src/tv.rs` is the TV Player: it finds Rokus (SSDP), starts the kinetube app, sends it commands and reads Now Playing over ECP on port 8060. Its calls block, so `main.rs` gives each TV Player a thread. `roku/` is the Roku app (BrightScript), reinstalled by hand (steps in a comment on issue #3).
+- `src/tv.rs` is the TV Player: it finds Rokus (SSDP), starts the kinetube app, sends it commands and reads Now Playing over ECP on port 8060. Its calls block, so `main.rs` runs them in `block_in_place`. `roku/` is the Roku app (BrightScript), reinstalled by hand (steps in a comment on issue #3).
+- `src/saved.rs` writes and reads the state files of the Queue, the Quality and the saved TV (and `saved::value`, the `key = value` reader the Look uses too). It never touches the disk; `main.rs` does.
 - `src/look.rs` names the Themes and Layouts and reads and writes the saved Look. `src/ui.rs` maps each Theme to its colors (`Palette`) and each Layout to a screen split.
 - `src/ui.rs` draws `App` state with ratatui and never changes it. In iTerm2, a thumbnail is the original JPEG, and iTerm2 scales it (`thumbs::Iterm2Image`). Elsewhere thumbnails render through ratatui-image, which detects Kitty or Sixel support and falls back to colored blocks.
 
@@ -38,6 +40,7 @@ Time inside `app.rs` is counted in `Msg::Tick`s (100 ms). Prefetch, Now Playing 
 | `App::update` | `tests/app.rs` | every behavior: keys, tabs, Filter/Search, Prefetch, play/Queue/Players, Channels |
 | mpv IPC | `tests/player.rs` | protocol mistakes, checked against a fake mpv on a real Unix socket |
 | TV over ECP | `tests/tv.rs` | wrong ECP paths or parameters (power on, launch with a position, pause, seek, stop), Now Playing misread from `query/media-player`, an exited app; checked against a fake Roku HTTP server on a local port |
+| saved state → text → saved state | `tests/saved.rs`, `tests/look.rs` | a Queue, Quality, TV or Look that does not survive a write and read back; a damaged file that fails instead of reading as empty or the default |
 | iTerm2 thumbnail → escape sequence | `tests/thumbs.rs` | a malformed image sequence, or ratatui drawing over the image |
 
 Screen drawing and the real yt-dlp and Player processes have no automated tests. Examples cover them by hand:

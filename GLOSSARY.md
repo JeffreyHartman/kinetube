@@ -16,17 +16,29 @@
 
 **Quality**: the tallest picture kinetube asks for in Watch, such as 1080p or 720p. One Quality covers every Player, and kinetube remembers it between runs. If a Video tops out lower, kinetube plays the tallest picture the Video has.
 
+**Quality picker**: the list of Qualities that **Q** opens. Picking one restarts the Video on the Active Player at the same position, in the new Quality.
+
 **Stream**: the playable address of a Video in one Mode. A Stream expires after a few hours.
 
 **Prefetch**: looking up a Video's Streams while it is highlighted, before play is pressed, so playback starts without waiting. A Prefetch starts once the cursor rests on a Video. It is cancelled when the cursor rests on another Video, unless a play is waiting for it.
 
 **Player**: one video player that kinetube controls: a window on this computer, or a TV. There can be several. A Player plays one Video at a time and keeps no list of its own. Closing a Player loses nothing.
 
-**TV Player**: a Player on a TV on the home network. When kinetube quits, the TV finishes the Video it is on and plays nothing after it.
+**Roku**: a Roku device on the home network, as a scan finds it. Messages about a scan say Roku, because a Roku is not a TV to kinetube until it has the kinetube app.
+
+**TV**: a Roku with the kinetube app installed (developer mode on). Only a TV can run a TV Player. A Roku without the app shows as "developer mode off".
+
+**TV Player**: a Player on a TV on the home network. It plays only Watch. When kinetube quits, the TV finishes the Video it is on and plays nothing after it.
+
+**Saved TV**: the TV that **t** plays on. kinetube remembers it between runs, by address and serial number. The first **t**, or a Saved TV that does not answer, scans the home network for one.
+
+**TV list**: the Rokus a scan found, which **t** shows while a TV Player runs. Picking a TV makes it the Saved TV, and the Video on the old TV continues on the new one at its position.
 
 **Active Player**: the Player that play, Queue and transport commands go to. The most recently started Player becomes the Active Player.
 
-**Queue**: the ordered list of Videos still to watch. kinetube has one Queue, kept between runs. Starting the Queue plays it on the Active Player, and when one Video ends, the next one starts. A Video leaves the Queue when it ends or is skipped. A half-watched Video resumes where it stopped. Playing a Video right away does not change the Queue; when that Video ends, the Queue continues if it was playing. Not a YouTube playlist.
+**Queue**: the ordered list of Videos still to watch. kinetube has one Queue, kept between runs. Starting the Queue plays it on the Active Player, and when one Video ends, the next one starts. After the last Video the Queue stops; it does not start again from the top. A Video leaves the Queue when it ends or is skipped. A half-watched Video resumes at its Resume position. Playing a Video right away does not change the Queue; when that Video ends, the Queue continues if it was playing. Not a YouTube playlist.
+
+**Resume position**: where a Queue Video stopped before its end, kept with its Queue entry and saved with the Queue. It is taken from Now Playing when the Video is interrupted: by a Video played right away, by starting the Queue at another row, by a Player that closes, or by quitting kinetube. The next start of the Queue on that entry starts there.
 
 **Now Playing**: the Video the Active Player is on, with its position, length and paused state.
 

@@ -261,7 +261,7 @@ fn draw_quality(f: &mut Frame, app: &App, th: &Palette) {
 /// The TV list: the Rokus a scan found, the TV that plays now marked, and
 /// Rokus without the kinetube app greyed out.
 fn draw_tvs(f: &mut Frame, app: &App, th: &Palette) {
-    let title = " TVs · Enter pick · Esc close ";
+    let title = " TV list · Enter pick · Esc close ";
     let Some(found) = app.tv_list() else {
         let lines = vec![Line::from(Span::styled("  Looking for Rokus…", th.dim()))];
         return draw_picker(f, th, 52, title, lines);
@@ -694,7 +694,7 @@ fn draw_help(f: &mut Frame, th: &Palette) {
         ("Play", "Enter · l listen (audio only)"),
         ("Queue", "a add · A add in Listen · 5 Queue tab (Enter start here · d remove · C clear)"),
         ("New player", "P play in another window · p switch Active Player"),
-        ("TV", "t play on the Roku TV (Watch only) · t again: switch TV"),
+        ("TV", "t play on the TV (Watch only) · t again: the TV list"),
         ("Player", "Space pause · n next · ← → seek 10s"),
         ("Channel", "c open the selected Video's Channel"),
         ("Links", "o open in browser · y copy link"),
