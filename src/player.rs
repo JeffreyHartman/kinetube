@@ -105,8 +105,12 @@ impl Ipc {
 
     /// Play `stream` now, replacing the Video the Player is on. A Player
     /// plays one Video at a time; kinetube holds the Queue (ADR 0005).
-    pub async fn load(&self, stream: &str, title: &str, mode: Mode) -> Result<()> {
+    /// `start` is seconds into the Video; `None` starts at the beginning.
+    pub async fn load(&self, stream: &str, title: &str, mode: Mode, start: Option<f64>) -> Result<()> {
         let mut opts = json!({"force-media-title": title});
+        if let Some(s) = start {
+            opts["start"] = json!(s.to_string());
+        }
         // IINA keeps vid=no from a Listen for every later file, so Watch must
         // turn video back on.
         opts["vid"] = json!(match mode {
@@ -173,14 +177,15 @@ impl Backend {
     }
 }
 
-/// Start a new Player playing `stream`, with its IPC socket at `socket`.
-/// Returns once the socket accepts connections.
+/// Start a new Player playing `stream`, with its IPC socket at `socket`,
+/// `start` seconds in if given. Returns once the socket accepts connections.
 pub async fn launch(
     backend: &Backend,
     socket: &Path,
     stream: &str,
     title: &str,
     mode: Mode,
+    start: Option<f64>,
 ) -> Result<Ipc> {
     let _ = std::fs::remove_file(socket);
     let sock = socket.display().to_string();
@@ -200,6 +205,9 @@ pub async fn launch(
                 // A live stream has no audio-only Stream; music mode would show its video.
                 c.arg("--music-mode").arg("--mpv-vid=no");
             }
+            if let Some(s) = start {
+                c.arg(format!("--mpv-start={s}"));
+            }
             c.arg(stream);
             c
         }
@@ -218,6 +226,9 @@ pub async fn launch(
                 .arg(format!("--force-media-title={title}"));
             if mode == Mode::Listen {
                 c.arg("--vid=no");
+            }
+            if let Some(s) = start {
+                c.arg(format!("--start={s}"));
             }
             c.arg(stream);
             c

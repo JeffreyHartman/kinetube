@@ -91,9 +91,11 @@ pub enum Effect {
     /// Stop a Prefetch the cursor has left. A result already on its way
     /// may still arrive; it is kept like any other.
     CancelPrefetch(String),
-    StartPlayer { player: PlayerId, stream: String, title: String, mode: Mode },
-    /// Play this Stream now, replacing the Video the Player is on.
-    Load { player: PlayerId, stream: String, title: String, mode: Mode },
+    /// Start a new Player on this Stream, at `start` seconds if given.
+    StartPlayer { player: PlayerId, stream: String, title: String, mode: Mode, start: Option<f64> },
+    /// Play this Stream now, replacing the Video the Player is on. Starts at
+    /// `start` seconds if given, otherwise at the beginning.
+    Load { player: PlayerId, stream: String, title: String, mode: Mode, start: Option<f64> },
     TogglePause(PlayerId),
     /// Stop as if the Video ended.
     Stop(PlayerId),
@@ -240,11 +242,14 @@ struct Pending {
     target: Target,
 }
 
-/// One Video in the Queue, and the Mode it plays in.
+/// One Video in the Queue, the Mode it plays in, and where it resumes.
 #[derive(Debug, Clone, PartialEq)]
 pub struct QueueEntry {
     pub video: Video,
     pub mode: Mode,
+    /// Seconds into the Video where it stopped before its end. The next
+    /// start of the Queue on this entry starts there.
+    pub resume: Option<f64>,
 }
 
 /// What kinetube is playing, which decides what happens when that Video
@@ -606,6 +611,7 @@ impl App {
             // Queue tab rows.
             Key::Enter if queue_tab => {
                 if self.queue_cursor < self.queue.len() {
+                    self.keep_resume_position();
                     self.queue_row = self.queue_cursor;
                     self.play_queue()
                 } else {
@@ -981,7 +987,8 @@ impl App {
     /// this Video if it was playing.
     fn execute(&mut self, p: &Pending) -> Vec<Effect> {
         let then_queue = self.queue_playing();
-        let fx = self.send(&p.video, p.mode, p.target);
+        self.keep_resume_position();
+        let fx = self.send(&p.video, p.mode, p.target, None);
         if !fx.is_empty() {
             self.playing = Playing::RightAway { then_queue };
             self.queue_waits_for = None;
@@ -989,8 +996,9 @@ impl App {
         fx
     }
 
-    /// Send a Video with a fresh Stream to a Player.
-    fn send(&mut self, video: &Video, mode: Mode, target: Target) -> Vec<Effect> {
+    /// Send a Video with a fresh Stream to a Player, starting at `start`
+    /// seconds if given.
+    fn send(&mut self, video: &Video, mode: Mode, target: Target, start: Option<f64>) -> Vec<Effect> {
         let Some(stream) = self.fresh(&video.id).and_then(|r| r.stream(mode)) else {
             self.message = Some(format!("“{}” has no playable stream", video.title));
             return vec![];
@@ -999,14 +1007,14 @@ impl App {
         let title = video.title.clone();
         let fx = match (target, self.active) {
             (Target::Active, Some(player)) => {
-                vec![Effect::Load { player, stream: stream.clone(), title, mode }]
+                vec![Effect::Load { player, stream: stream.clone(), title, mode, start }]
             }
             _ => {
                 let player = PlayerId(self.next_player);
                 self.next_player += 1;
                 self.players.push(PlayerSlot { id: player, status: None, polling: false });
                 self.active = Some(player);
-                vec![Effect::StartPlayer { player, stream: stream.clone(), title, mode }]
+                vec![Effect::StartPlayer { player, stream: stream.clone(), title, mode, start }]
             }
         };
         self.sent = self.active.map(|p| (p, stream));
@@ -1025,7 +1033,7 @@ impl App {
     fn add_to_queue(&mut self, mode: Mode) -> Vec<Effect> {
         let Some(video) = self.selected().cloned() else { return vec![] };
         self.message = Some(format!("Added to the Queue: {}", video.title));
-        self.queue.push(QueueEntry { video, mode });
+        self.queue.push(QueueEntry { video, mode, resume: None });
         if self.playing == Playing::Nothing {
             self.queue_row = 0;
             self.play_queue()
@@ -1040,7 +1048,7 @@ impl App {
         if self.queue_row >= self.queue.len() {
             self.queue_row = 0;
         }
-        let Some(QueueEntry { video, mode }) = self.queue.get(self.queue_row).cloned() else {
+        let Some(QueueEntry { video, mode, resume }) = self.queue.get(self.queue_row).cloned() else {
             self.playing = Playing::Nothing;
             self.queue_waits_for = None;
             return vec![];
@@ -1051,11 +1059,30 @@ impl App {
             return self.lookup(video.id);
         }
         self.queue_waits_for = None;
-        let fx = self.send(&video, mode, Target::Active);
+        let fx = self.send(&video, mode, Target::Active, resume);
         if fx.is_empty() {
             self.playing = Playing::Nothing;
         }
         fx
+    }
+
+    /// The Queue Video that plays is about to stop before its end. Keep the
+    /// last Now Playing position seen for it with its Queue entry.
+    fn keep_resume_position(&mut self) {
+        if self.playing != Playing::Queue || self.queue_waits_for.is_some() {
+            return;
+        }
+        let Some((player, stream)) = &self.sent else { return };
+        let position = self
+            .players
+            .iter()
+            .find(|p| p.id == *player)
+            .and_then(|p| p.status.as_ref())
+            .filter(|s| s.stream.as_ref() == Some(stream) && !s.ended)
+            .and_then(|s| s.position);
+        if let (Some(pos), Some(entry)) = (position, self.queue.get_mut(self.queue_row)) {
+            entry.resume = Some(pos);
+        }
     }
 
     /// The Video kinetube sent ended, or `n` skipped it. A Queue Video
@@ -1133,6 +1160,9 @@ impl App {
     /// A closed Player takes nothing with it: the Queue stays, and the next
     /// start of the Queue plays its top entry.
     fn forget_player(&mut self, player: PlayerId) {
+        if self.sent.as_ref().is_some_and(|(p, _)| *p == player) {
+            self.keep_resume_position();
+        }
         self.players.retain(|p| p.id != player);
         if self.active == Some(player) {
             self.active = self.players.last().map(|p| p.id);

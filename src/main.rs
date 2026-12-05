@@ -289,12 +289,12 @@ impl Runtime {
                     }
                 });
             }
-            Effect::StartPlayer { player, stream, title, mode } => {
+            Effect::StartPlayer { player, stream, title, mode, start } => {
                 report(&tx, LogKind::Info, format!("player {}: start {mode:?} “{title}”", player.0));
                 let (ptx, prx) = mpsc::unbounded_channel();
                 self.players.insert(player, ptx);
                 let backend = self.backend.clone();
-                tokio::spawn(player_task(player, backend, stream, title, mode, prx, tx));
+                tokio::spawn(player_task(player, backend, stream, title, mode, start, prx, tx));
             }
             Effect::OpenUrl(url) => {
                 let opener = if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
@@ -336,11 +336,12 @@ async fn player_task(
     stream: String,
     title: String,
     mode: Mode,
+    start: Option<f64>,
     mut cmds: mpsc::UnboundedReceiver<PlayerCmd>,
     tx: mpsc::UnboundedSender<Msg>,
 ) {
     let socket = socket_path(player);
-    let ipc: Ipc = match player::launch(&backend, &socket, &stream, &title, mode).await {
+    let ipc: Ipc = match player::launch(&backend, &socket, &stream, &title, mode, start).await {
         Ok(ipc) => {
             let _ = tx.send(Msg::PlayerStarted { player, result: Ok(()) });
             ipc
@@ -359,7 +360,7 @@ async fn player_task(
             report(&tx, LogKind::Info, format!("player {} → {cmd}", player.0));
         }
         let r = match e {
-            Effect::Load { stream, title, mode, .. } => ipc.load(&stream, &title, mode).await,
+            Effect::Load { stream, title, mode, start, .. } => ipc.load(&stream, &title, mode, start).await,
             Effect::TogglePause(_) => ipc.toggle_pause().await,
             Effect::Stop(_) => ipc.stop().await,
             Effect::Seek(_, s) => ipc.seek(s).await,
@@ -395,7 +396,8 @@ async fn player_task(
 /// A Player command as the Log shows it. Polls are not shown.
 fn describe(e: &Effect) -> Option<String> {
     Some(match e {
-        Effect::Load { title, mode, .. } => format!("load {mode:?} “{title}”"),
+        Effect::Load { title, mode, start: None, .. } => format!("load {mode:?} “{title}”"),
+        Effect::Load { title, mode, start: Some(s), .. } => format!("load {mode:?} “{title}” at {s:.0}s"),
         Effect::TogglePause(_) => "pause / resume".into(),
         Effect::Stop(_) => "stop".into(),
         Effect::Seek(_, s) => format!("seek {s:+.0}s"),

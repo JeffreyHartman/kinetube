@@ -37,17 +37,20 @@ async fn main() -> anyhow::Result<()> {
     println!("Player backend: {backend:?}");
     let sock = std::path::PathBuf::from("/tmp/kine-smoke.sock");
     let t = Instant::now();
-    let ipc = player::launch(&backend, &sock, a.listen.as_deref().unwrap(), &home[0].title, Mode::Listen).await?;
+    let ipc = player::launch(&backend, &sock, a.listen.as_deref().unwrap(), &home[0].title, Mode::Listen, None).await?;
     println!("Player up in {:.1?}", t.elapsed());
     let s = ipc.status().await?;
     anyhow::ensure!(s.stream.as_deref() == a.listen.as_deref(), "the first Video is not loaded");
-    ipc.load(b.listen.as_deref().unwrap(), &home[1].title, Mode::Listen).await?;
+    // A resumed Queue Video starts mid-Video: a third of the way in.
+    let start = home[1].duration.map_or(10.0, |d| (d / 3) as f64);
+    ipc.load(b.listen.as_deref().unwrap(), &home[1].title, Mode::Listen, Some(start)).await?;
     tokio::time::sleep(Duration::from_secs(4)).await;
     let s = ipc.status().await?;
     println!("Now Playing: {:?} at {:?}/{:?} paused={} ended={}",
         s.title, s.position, s.duration, s.paused, s.ended);
     anyhow::ensure!(s.stream.as_deref() == b.listen.as_deref(), "Load did not replace the Video");
     anyhow::ensure!(!s.ended, "the new Video reports an end already");
+    anyhow::ensure!(s.position.is_some_and(|p| p >= start), "Load did not start at {start} s");
     ipc.stop().await?;
     tokio::time::sleep(Duration::from_secs(2)).await;
     let s = ipc.status().await?;

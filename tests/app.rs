@@ -289,6 +289,7 @@ fn start(player: PlayerId, id: &str, title: &str, mode: Mode) -> Effect {
         stream: format!("https://stream.test/{id}/{kind}"),
         title: title.into(),
         mode,
+        start: None,
     }
 }
 
@@ -298,7 +299,20 @@ fn stream(id: &str, mode: Mode) -> String {
 }
 
 fn load(player: PlayerId, id: &str, title: &str, mode: Mode) -> Effect {
-    Effect::Load { player, stream: stream(id, mode), title: title.into(), mode }
+    Effect::Load { player, stream: stream(id, mode), title: title.into(), mode, start: None }
+}
+
+/// A Load that starts `seconds` into the Video.
+fn load_at(player: PlayerId, id: &str, title: &str, mode: Mode, seconds: f64) -> Effect {
+    Effect::Load { player, stream: stream(id, mode), title: title.into(), mode, start: Some(seconds) }
+}
+
+/// The Player reports Now Playing: this Video's Stream at `position`.
+fn at(app: &mut App, player: PlayerId, id: &str, mode: Mode, position: f64) -> Vec<Effect> {
+    app.update(Msg::PlayerStatus {
+        player,
+        result: Ok(Status { stream: Some(stream(id, mode)), position: Some(position), ..Default::default() }),
+    })
 }
 
 /// The Player reports that the Video with this Stream reached its end.
@@ -984,6 +998,78 @@ fn a_failed_lookup_for_the_queue_stops_it_and_says_why() {
     assert!(app.message().unwrap().contains("Video unavailable"));
     assert_eq!(queue_ids(&app), vec!["a1"]);
     assert_eq!(app.queue_finding_stream(), None);
+}
+
+#[test]
+fn a_queue_video_interrupted_by_enter_resumes_where_it_stopped() {
+    let mut app = all_resolved();
+    press(&mut app, "aja"); // the Queue: a1 (playing), b2
+    app.update(Msg::PlayerStarted { player: P1, result: Ok(()) });
+    at(&mut app, P1, "a1", Mode::Watch, 61.5);
+    press(&mut app, "j");
+    key(&mut app, Key::Enter); // c3 right away
+    at(&mut app, P1, "c3", Mode::Watch, 5.0);
+    press(&mut app, "5");
+    assert_eq!(
+        key(&mut app, Key::Enter),
+        vec![load_at(P1, "a1", "Lofi beats to study to", Mode::Watch, 61.5)]
+    );
+}
+
+#[test]
+fn a_queue_video_whose_player_closed_resumes_where_it_stopped() {
+    let mut app = all_resolved();
+    press(&mut app, "aja"); // the Queue: a1 (playing), b2
+    app.update(Msg::PlayerStarted { player: P1, result: Ok(()) });
+    at(&mut app, P1, "a1", Mode::Watch, 61.5);
+    app.update(Msg::PlayerStatus { player: P1, result: Err("player closed".into()) });
+    press(&mut app, "5");
+    assert_eq!(
+        key(&mut app, Key::Enter),
+        vec![Effect::StartPlayer {
+            player: P2,
+            stream: stream("a1", Mode::Watch),
+            title: "Lofi beats to study to".into(),
+            mode: Mode::Watch,
+            start: Some(61.5),
+        }]
+    );
+}
+
+#[test]
+fn starting_the_queue_at_another_row_keeps_the_stopped_videos_position() {
+    let mut app = all_resolved();
+    press(&mut app, "aja"); // the Queue: a1 (playing), b2
+    app.update(Msg::PlayerStarted { player: P1, result: Ok(()) });
+    at(&mut app, P1, "a1", Mode::Watch, 61.5);
+    press(&mut app, "5j");
+    assert_eq!(key(&mut app, Key::Enter), vec![load(P1, "b2", "Rainy jazz cafe", Mode::Watch)]);
+    press(&mut app, "k");
+    assert_eq!(
+        key(&mut app, Key::Enter),
+        vec![load_at(P1, "a1", "Lofi beats to study to", Mode::Watch, 61.5)]
+    );
+}
+
+#[test]
+fn a_video_that_ended_or_was_skipped_leaves_no_position_behind() {
+    let mut app = all_resolved();
+    press(&mut app, "aja"); // the Queue: a1 (playing), b2
+    app.update(Msg::PlayerStarted { player: P1, result: Ok(()) });
+    at(&mut app, P1, "a1", Mode::Watch, 61.5);
+    ended(&mut app, P1, "a1", Mode::Watch); // b2 plays
+    at(&mut app, P1, "b2", Mode::Watch, 30.0);
+    assert_eq!(press(&mut app, "n"), vec![Effect::Stop(P1)], "skipped b2; the Queue is empty");
+    assert!(app.queue().is_empty());
+    assert_eq!(
+        press(&mut app, "ka"),
+        vec![load(P1, "a1", "Lofi beats to study to", Mode::Watch)],
+        "a1 added again starts from the beginning"
+    );
+    press(&mut app, "j");
+    press(&mut app, "a");
+    assert_eq!(press(&mut app, "n"), vec![load(P1, "b2", "Rainy jazz cafe", Mode::Watch)]);
+    assert!(app.queue().iter().all(|e| e.resume.is_none()));
 }
 
 // ---- Look: Theme, Layout, Log ----------------------------------------------

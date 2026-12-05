@@ -57,8 +57,8 @@ fn fake_mpv(props: HashMap<&'static str, Value>) -> FakeMpv {
 async fn load_replaces_the_current_video_and_unpauses() {
     let mpv = fake_mpv(HashMap::new());
     let ipc = Ipc::new(&mpv.path);
-    ipc.load("https://stream.test/96-1", "Song A", Mode::Watch).await.unwrap();
-    ipc.load("https://stream.test/140", "Song B", Mode::Listen).await.unwrap();
+    ipc.load("https://stream.test/96-1", "Song A", Mode::Watch, None).await.unwrap();
+    ipc.load("https://stream.test/140", "Song B", Mode::Listen, None).await.unwrap();
     let got = mpv.received.lock().unwrap().clone();
     assert_eq!(
         got,
@@ -70,6 +70,20 @@ async fn load_replaces_the_current_video_and_unpauses() {
                    {"force-media-title": "Song B", "vid": "no"}]),
             json!(["set_property", "pause", false]),
         ]
+    );
+}
+
+/// A half-watched Queue Video resumes; mpv takes the start as a file option.
+#[tokio::test]
+async fn load_with_a_start_position_starts_the_video_there() {
+    let mpv = fake_mpv(HashMap::new());
+    let ipc = Ipc::new(&mpv.path);
+    ipc.load("https://stream.test/96-1", "Song A", Mode::Watch, Some(61.5)).await.unwrap();
+    let got = mpv.received.lock().unwrap().clone();
+    assert_eq!(
+        got[0],
+        json!(["loadfile", "https://stream.test/96-1", "replace", -1,
+               {"force-media-title": "Song A", "vid": "auto", "start": "61.5"}])
     );
 }
 
@@ -168,7 +182,7 @@ async fn a_player_with_nothing_loaded_is_not_ready() {
 async fn no_playlist_commands_are_ever_sent() {
     let mpv = fake_mpv(HashMap::from([("eof-reached", json!(true))]));
     let ipc = Ipc::new(&mpv.path);
-    ipc.load("https://stream.test/96-1", "Song A", Mode::Watch).await.unwrap();
+    ipc.load("https://stream.test/96-1", "Song A", Mode::Watch, None).await.unwrap();
     ipc.toggle_pause().await.unwrap();
     ipc.seek(10.0).await.unwrap();
     ipc.stop().await.unwrap();
