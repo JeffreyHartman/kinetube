@@ -6,3 +6,4 @@ pub mod thumbs;
 pub mod watchpage;
 pub mod ui;
 pub mod look;
+pub mod saved;

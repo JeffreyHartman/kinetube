@@ -103,6 +103,8 @@ pub enum Effect {
     CopyText(String),
     /// Remember the Look for the next run.
     SaveLook(Look),
+    /// Remember the Queue for the next run. Sent after every Queue change.
+    SaveQueue(Vec<QueueEntry>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -144,6 +146,8 @@ pub enum InputMode {
     Filter,
     /// Typing edits a Search query; Enter sends it.
     Search,
+    /// "Clear the Queue? (y/n)": `y` clears it, any other key does not.
+    ClearQueue,
 }
 
 /// Loading state of a tab's Feed.
@@ -268,6 +272,13 @@ struct PlayerSlot {
     polling: bool,
 }
 
+/// State an earlier run saved, given to the App at startup.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Saved {
+    pub look: Look,
+    pub queue: Vec<QueueEntry>,
+}
+
 pub struct App {
     tab: Tab,
     /// One List per Tab, indexed by Tab::index (the Queue tab's stays empty).
@@ -299,6 +310,8 @@ pub struct App {
 
     /// kinetube's one Queue (ADR 0005). Players hold no list of their own.
     queue: Vec<QueueEntry>,
+    /// The Queue changed during this `update`; it ends with a save.
+    queue_changed: bool,
     /// The Queue row that plays, or plays next when the Queue continues.
     queue_row: usize,
     playing: Playing,
@@ -320,6 +333,13 @@ impl App {
 
     /// Start with a Look saved by an earlier run.
     pub fn with_look(look: Look) -> (App, Vec<Effect>) {
+        App::with_saved(Saved { look, ..Default::default() })
+    }
+
+    /// Start with the Look and Queue saved by an earlier run. The Queue
+    /// waits on the Queue tab; it does not start playing.
+    pub fn with_saved(saved: Saved) -> (App, Vec<Effect>) {
+        let Saved { look, queue } = saved;
         let lists = Tab::ALL
             .iter()
             .map(|t| {
@@ -352,7 +372,8 @@ impl App {
             fetched_details: HashMap::new(),
             details_in_flight: HashSet::new(),
             pending_now: vec![],
-            queue: vec![],
+            queue,
+            queue_changed: false,
             queue_row: 0,
             playing: Playing::Nothing,
             queue_waits_for: None,
@@ -487,6 +508,14 @@ impl App {
     // ---- write side -----------------------------------------------------
 
     pub fn update(&mut self, msg: Msg) -> Vec<Effect> {
+        let mut fx = self.handle(msg);
+        if std::mem::take(&mut self.queue_changed) {
+            fx.push(Effect::SaveQueue(self.queue.clone()));
+        }
+        fx
+    }
+
+    fn handle(&mut self, msg: Msg) -> Vec<Effect> {
         match msg {
             Msg::Key(k) => {
                 self.message = None;
@@ -551,6 +580,14 @@ impl App {
             InputMode::Normal => self.on_command(key),
             InputMode::Filter => self.on_filter_key(key),
             InputMode::Search => self.on_search_key(key),
+            InputMode::ClearQueue => {
+                self.mode = InputMode::Normal;
+                if key == Key::Char('y') {
+                    self.clear_queue();
+                    self.message = Some("Queue cleared".into());
+                }
+                vec![]
+            }
         }
     }
 
@@ -614,6 +651,10 @@ impl App {
             }
             Key::Char('d') if queue_tab => {
                 self.remove_queue_row(self.queue_cursor);
+                vec![]
+            }
+            Key::Char('C') if queue_tab && !self.queue.is_empty() => {
+                self.mode = InputMode::ClearQueue;
                 vec![]
             }
 
@@ -1025,7 +1066,7 @@ impl App {
     fn add_to_queue(&mut self, mode: Mode) -> Vec<Effect> {
         let Some(video) = self.selected().cloned() else { return vec![] };
         self.message = Some(format!("Added to the Queue: {}", video.title));
-        self.queue.push(QueueEntry { video, mode });
+        self.queue_mut().push(QueueEntry { video, mode });
         if self.playing == Playing::Nothing {
             self.queue_row = 0;
             self.play_queue()
@@ -1065,7 +1106,8 @@ impl App {
             Playing::Nothing => vec![],
             Playing::Queue => {
                 if self.queue_waits_for.is_none() && self.queue_row < self.queue.len() {
-                    self.queue.remove(self.queue_row);
+                    let row = self.queue_row;
+                    self.queue_mut().remove(row);
                     self.clamp_queue_cursor();
                 }
                 self.play_queue()
@@ -1093,7 +1135,7 @@ impl App {
         if i >= self.queue.len() {
             return;
         }
-        self.queue.remove(i);
+        self.queue_mut().remove(i);
         if i < self.queue_row {
             self.queue_row -= 1;
         } else if i == self.queue_row && self.playing == Playing::Queue {
@@ -1106,6 +1148,25 @@ impl App {
             }
         }
         self.clamp_queue_cursor();
+    }
+
+    /// Empty the Queue. A Video it is playing plays on, and then the
+    /// Player stops.
+    fn clear_queue(&mut self) {
+        self.queue_mut().clear();
+        self.queue_row = 0;
+        self.queue_cursor = 0;
+        self.playing = match self.playing {
+            Playing::Queue if self.queue_waits_for.take().is_some() => Playing::Nothing,
+            Playing::Nothing => Playing::Nothing,
+            _ => Playing::RightAway { then_queue: false },
+        };
+    }
+
+    /// Every change to the Queue goes through here, so each one is saved.
+    fn queue_mut(&mut self) -> &mut Vec<QueueEntry> {
+        self.queue_changed = true;
+        &mut self.queue
     }
 
     fn clamp_queue_cursor(&mut self) {

@@ -513,11 +513,20 @@ fn draw_queue(f: &mut Frame, area: Rect, app: &App, th: &Palette) {
             }
         })
         .collect();
+    let asking = app.input_mode() == InputMode::ClearQueue;
+    let [rows_area, ask_area] =
+        Split::vertical([Constraint::Min(1), Constraint::Length(if asking { 1 } else { 0 })]).areas(inner);
     let table = Table::new(rows, [Constraint::Fill(1)])
         .row_highlight_style(Style::new().bg(th.select_bg).bold())
         .highlight_symbol(th.cursor);
     let mut state = TableState::default().with_selected(Some(app.cursor()));
-    f.render_stateful_widget(table, inner, &mut state);
+    f.render_stateful_widget(table, rows_area, &mut state);
+    if asking {
+        f.render_widget(
+            Line::from(Span::styled("Clear the Queue? (y/n)", Style::new().fg(th.warn).bold())),
+            ask_area,
+        );
+    }
 }
 
 fn draw_queue_keys(f: &mut Frame, area: Rect, th: &Palette) {
@@ -529,6 +538,7 @@ fn draw_queue_keys(f: &mut Frame, area: Rect, th: &Palette) {
         Line::from(""),
         Line::from("Enter  start the Queue here"),
         Line::from("d      remove this Video"),
+        Line::from("C      clear the Queue"),
         Line::from("Space  pause / resume"),
         Line::from("n      next in the Queue"),
         Line::from("← →    seek 10s"),
@@ -596,7 +606,7 @@ fn draw_help(f: &mut Frame, th: &Palette) {
         ("Filter this list", "/ then type · Enter keep · Esc clear"),
         ("Search YouTube", "s (on a Channel tab: search that Channel)"),
         ("Play", "Enter · l listen (audio only)"),
-        ("Queue", "a add · A add in Listen · 5 Queue tab (Enter start here · d remove)"),
+        ("Queue", "a add · A add in Listen · 5 Queue tab (Enter start here · d remove · C clear)"),
         ("New player", "P play in another window · p switch Active Player"),
         ("Player", "Space pause · n next · ← → seek 10s"),
         ("Channel", "c open the selected Video's Channel"),
