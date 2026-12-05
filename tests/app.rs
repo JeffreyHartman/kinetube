@@ -1399,3 +1399,165 @@ fn the_picker_knows_how_tall_the_playing_video_goes() {
     key(&mut app, Key::Enter);
     assert_eq!(app.playing_tops_out(), Some(480));
 }
+
+// ---- the TV Player -----------------------------------------------------------
+
+use kinetube::domain::{FoundTv, Tv};
+
+fn living_room() -> Tv {
+    Tv { address: "192.168.1.172:8060".into(), serial: "X026009ABC12".into() }
+}
+
+/// Home loaded and all three Videos resolved, with the TV saved by an earlier run.
+fn with_tv() -> App {
+    let (mut app, _) = App::with_saved(Saved { tv: Some(living_room()), ..Default::default() });
+    app.update(Msg::FeedLoaded { feed: Feed::Home, result: Ok(three()) });
+    for id in ["a1", "b2", "c3"] {
+        resolve_ok(&mut app, id);
+    }
+    app
+}
+
+fn start_tv(player: PlayerId, id: &str, title: &str) -> Effect {
+    Effect::StartTvPlayer { player, tv: living_room(), stream: stream(id, Mode::Watch), title: title.into(), start: None }
+}
+
+#[test]
+fn t_starts_a_tv_player_on_the_saved_tv_and_makes_it_active() {
+    let mut app = with_tv();
+    assert_eq!(press(&mut app, "t"), vec![start_tv(P1, "a1", "Lofi beats to study to")]);
+    assert_eq!(app.active_player(), Some(P1));
+    app.update(Msg::PlayerStarted { player: P1, result: Ok(()) });
+    press(&mut app, "j");
+    assert_eq!(no_saves(press(&mut app, "a")), vec![], "the TV plays a1, so b2 waits in the Queue");
+    assert_eq!(key(&mut app, Key::Enter), vec![load(P1, "b2", "Rainy jazz cafe", Mode::Watch)], "Enter goes to the TV");
+}
+
+#[test]
+fn the_queue_advances_on_the_tv() {
+    let mut app = with_tv();
+    press(&mut app, "t");
+    app.update(Msg::PlayerStarted { player: P1, result: Ok(()) });
+    press(&mut app, "j");
+    press(&mut app, "a");
+    press(&mut app, "j");
+    press(&mut app, "a");
+    press(&mut app, "5");
+    assert_eq!(no_saves(key(&mut app, Key::Enter)), vec![load(P1, "b2", "Rainy jazz cafe", Mode::Watch)], "the Queue starts on the TV");
+    assert_eq!(no_saves(ended(&mut app, P1, "b2", Mode::Watch)), vec![load(P1, "c3", "Synthwave for coding", Mode::Watch)]);
+    assert_eq!(queue_ids(&app), vec!["c3"]);
+}
+
+#[test]
+fn p_switches_between_the_tv_and_iina() {
+    let mut app = with_tv();
+    key(&mut app, Key::Enter);
+    assert_eq!(press(&mut app, "jt"), vec![Effect::FetchThumbnail("b2".into()), start_tv(P2, "b2", "Rainy jazz cafe")]);
+    press(&mut app, "p");
+    assert_eq!(app.active_player(), Some(P1));
+    assert_eq!(key(&mut app, Key::Right), vec![Effect::Seek(P1, 10.0)]);
+    press(&mut app, "p");
+    assert_eq!(key(&mut app, Key::Char(
+' '
+)), vec![Effect::TogglePause(P2)]);
+}
+
+fn last_log(app: &App) -> String {
+    app.log().last().map(|l| l.text.clone()).unwrap_or_default()
+}
+
+#[test]
+fn l_with_the_tv_active_only_writes_a_log_line() {
+    let mut app = with_tv();
+    press(&mut app, "t");
+    app.update(Msg::PlayerStarted { player: P1, result: Ok(()) });
+    press(&mut app, "j");
+    assert_eq!(press(&mut app, "l"), vec![]);
+    assert_eq!(last_log(&app), "Listen plays on this computer only");
+}
+
+#[test]
+fn a_listen_queue_entry_plays_in_watch_on_the_tv() {
+    let mut app = with_tv();
+    press(&mut app, "t");
+    app.update(Msg::PlayerStarted { player: P1, result: Ok(()) });
+    press(&mut app, "j");
+    press(&mut app, "A");
+    press(&mut app, "5");
+    assert_eq!(no_saves(key(&mut app, Key::Enter)), vec![load(P1, "b2", "Rainy jazz cafe", Mode::Watch)]);
+    assert_eq!(last_log(&app), "“Rainy jazz cafe” plays in Watch: Listen plays on this computer only");
+}
+
+/// The TV reports that its kinetube app exited while on this Stream.
+fn app_exited(app: &mut App, player: PlayerId, id: &str) -> Vec<Effect> {
+    app.update(Msg::PlayerStatus {
+        player,
+        result: Ok(Status { stream: Some(stream(id, Mode::Watch)), stopped: true, ..Default::default() }),
+    })
+}
+
+#[test]
+fn an_exited_tv_app_keeps_the_queue_and_the_next_play_starts_it_again() {
+    let mut app = with_tv();
+    press(&mut app, "t");
+    app.update(Msg::PlayerStarted { player: P1, result: Ok(()) });
+    press(&mut app, "j");
+    press(&mut app, "a");
+    press(&mut app, "j");
+    press(&mut app, "a");
+    press(&mut app, "5");
+    key(&mut app, Key::Enter);
+    at(&mut app, P1, "b2", Mode::Watch, 42.0);
+    let fx = app_exited(&mut app, P1, "b2");
+    assert_eq!(no_saves(fx), vec![], "nothing plays next");
+    assert_eq!(queue_ids(&app), vec!["b2", "c3"], "the Queue is kept");
+    assert_eq!(app.queue()[0].resume, Some(42.0), "where b2 stopped");
+    assert_eq!(app.queue_playing_row(), None);
+    assert_eq!(app.active_player(), Some(P1), "the TV Player stays");
+    assert_eq!(no_saves(app_exited(&mut app, P1, "b2")), vec![], "a later poll changes nothing");
+    assert_eq!(
+        no_saves(key(&mut app, Key::Enter)),
+        vec![load_at(P1, "b2", "Rainy jazz cafe", Mode::Watch, 42.0)],
+        "starting the Queue again goes to the TV, which opens its app"
+    );
+}
+
+fn found(tv: Tv, name: &str, has_app: bool) -> FoundTv {
+    FoundTv { tv, name: name.into(), has_app }
+}
+
+fn express() -> FoundTv {
+    found(Tv { address: "192.168.1.130:8060".into(), serial: "X0EXPRESS".into() }, "Roku Express", false)
+}
+
+#[test]
+fn the_first_t_scans_for_a_tv_with_the_app_and_saves_it() {
+    let mut app = all_resolved();
+    assert_eq!(press(&mut app, "t"), vec![Effect::FindTvs]);
+    assert_eq!(app.active_player(), None);
+    let fx = app.update(Msg::TvsFound(vec![express(), found(living_room(), "Living Room", true)]));
+    assert_eq!(fx, vec![Effect::SaveTv(living_room()), start_tv(P1, "a1", "Lofi beats to study to")]);
+}
+
+#[test]
+fn a_scan_without_a_tv_with_the_app_says_so_in_the_log() {
+    let mut app = all_resolved();
+    press(&mut app, "t");
+    assert_eq!(app.update(Msg::TvsFound(vec![express()])), vec![]);
+    assert_eq!(last_log(&app), "No Roku with the kinetube app answered (Roku Express: developer mode off)");
+    assert_eq!(app.update(Msg::TvsFound(vec![])), vec![], "nobody waits for a second scan");
+}
+
+#[test]
+fn a_saved_tv_that_does_not_answer_is_scanned_for_once() {
+    let mut app = with_tv();
+    press(&mut app, "t");
+    let fx = app.update(Msg::PlayerStarted { player: P1, result: Err("the TV did not answer".into()) });
+    assert_eq!(fx, vec![Effect::FindTvs]);
+    assert_eq!(app.active_player(), None);
+    let moved = Tv { address: "192.168.1.99:8060".into(), ..living_room() };
+    let fx = app.update(Msg::TvsFound(vec![found(moved.clone(), "Living Room", true)]));
+    let start = Effect::StartTvPlayer { player: P2, tv: moved.clone(), stream: stream("a1", Mode::Watch), title: "Lofi beats to study to".into(), start: None };
+    assert_eq!(fx, vec![Effect::SaveTv(moved), start]);
+    assert_eq!(app.update(Msg::PlayerStarted { player: P2, result: Err("the TV did not answer".into()) }), vec![], "no second scan");
+}

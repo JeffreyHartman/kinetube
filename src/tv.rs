@@ -3,7 +3,7 @@
 //! up in ECP as the app with ID `dev`. Blocking: call from a thread of its
 //! own or `spawn_blocking`.
 
-use crate::domain::Tv;
+use crate::domain::{FoundTv, Tv};
 use crate::player::Status;
 use anyhow::{Context, Result, bail};
 use std::time::Duration;
@@ -193,4 +193,64 @@ impl TvPlayer {
         let xml = self.ecp.get("/query/active-app")?;
         Ok(xml.contains("id=\"dev\""))
     }
+}
+
+/// Scan the home network for Rokus: an SSDP M-SEARCH for `roku:ecp`, then
+/// for each answer its name and whether the kinetube app is installed.
+/// Answers that come within `wait` count. A Roku without developer mode, or
+/// with ECP set to Limited, has no kinetube app.
+pub fn discover(wait: Duration) -> Vec<FoundTv> {
+    let mut found: Vec<FoundTv> = vec![];
+    for address in ssdp_addresses(wait) {
+        let ecp = Ecp::new(&address);
+        let Ok(info) = ecp.get("/query/device-info") else { continue };
+        let Some(serial) = tag_text(&info, "serial-number").filter(|s| !s.is_empty()) else { continue };
+        if found.iter().any(|f| f.tv.serial == serial) {
+            continue;
+        }
+        let name = ["user-device-name", "friendly-device-name", "model-name"]
+            .iter()
+            .find_map(|t| tag_text(&info, t).filter(|n| !n.is_empty()))
+            .unwrap_or("Roku")
+            .to_string();
+        let has_app = ecp.get("/query/apps").is_ok_and(|xml| has_kinetube_app(&xml));
+        found.push(FoundTv { tv: Tv { address, serial: serial.to_string() }, name, has_app });
+    }
+    found
+}
+
+/// The `query/apps` reply lists the sideloaded kinetube app.
+pub fn has_kinetube_app(apps: &str) -> bool {
+    apps.split("<app ").skip(1).any(|a| a.contains("id=\"dev\"") && a.contains(">kinetube</app>"))
+}
+
+/// The `host:port` of every Roku that answers an SSDP search.
+fn ssdp_addresses(wait: Duration) -> Vec<String> {
+    use std::net::UdpSocket;
+    let mut out: Vec<String> = vec![];
+    let Ok(sock) = UdpSocket::bind("0.0.0.0:0") else { return out };
+    let search = "M-SEARCH * HTTP/1.1\r\nHost: 239.255.255.250:1900\r\nMan: \"ssdp:discover\"\r\nST: roku:ecp\r\nMX: 2\r\n\r\n";
+    // UDP can drop a packet; ask twice.
+    for _ in 0..2 {
+        let _ = sock.send_to(search.as_bytes(), "239.255.255.250:1900");
+    }
+    let deadline = std::time::Instant::now() + wait;
+    let mut buf = [0u8; 2048];
+    loop {
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() || sock.set_read_timeout(Some(left)).is_err() {
+            break;
+        }
+        let Ok((n, _)) = sock.recv_from(&mut buf) else { break };
+        let reply = String::from_utf8_lossy(&buf[..n]);
+        let location = reply
+            .lines()
+            .filter_map(|l| l.split_once(':'))
+            .find(|(k, _)| k.trim().eq_ignore_ascii_case("location"))
+            .map(|(_, v)| v.trim().trim_start_matches("http://").trim_end_matches('/').to_string());
+        if let Some(addr) = location.filter(|a| !a.is_empty() && !out.contains(a)) {
+            out.push(addr);
+        }
+    }
+    out
 }

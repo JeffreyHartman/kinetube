@@ -1,5 +1,5 @@
-//! State saved between runs in the state folder, next to the Look: the Queue
-//! and the Quality. Not settings: kinetube rewrites these files itself.
+//! State saved between runs in the state folder, next to the Look: the Queue,
+//! the Quality and the TV. Not settings: kinetube rewrites these files itself.
 //! Terms match GLOSSARY.md.
 //!
 //! The Queue is one line per entry, fields separated by tabs:
@@ -16,7 +16,7 @@
 //! half-watched Video starts next time; empty or missing means the beginning.
 
 use crate::app::QueueEntry;
-use crate::domain::{Mode, Quality, Video};
+use crate::domain::{Mode, Quality, Tv, Video};
 
 /// The Quality as saved text: `quality = 720p`.
 pub fn quality_text(quality: Quality) -> String {
@@ -30,6 +30,24 @@ pub fn parse_quality(text: &str) -> Quality {
         .filter(|(k, _)| k.trim() == "quality")
         .find_map(|(_, v)| Quality::ALL.into_iter().find(|q| q.name() == v.trim()))
         .unwrap_or_default()
+}
+
+/// The chosen TV as saved text: its ECP address and serial number.
+pub fn tv_text(tv: &Tv) -> String {
+    format!("address = {}\nserial = {}\n", tv.address, tv.serial)
+}
+
+/// Read a saved TV. A missing or damaged file gives no TV, so the next `t`
+/// scans for one.
+pub fn parse_tv(text: &str) -> Option<Tv> {
+    let value = |key: &str| {
+        text.lines()
+            .filter_map(|l| l.split_once('='))
+            .find(|(k, _)| k.trim() == key)
+            .map(|(_, v)| v.trim().to_string())
+            .filter(|v| !v.is_empty() && v.chars().all(|c| c.is_ascii_graphic()))
+    };
+    Some(Tv { address: value("address")?, serial: value("serial")? })
 }
 
 /// The Queue as saved text.

@@ -16,7 +16,8 @@ use tokio::sync::{Semaphore, mpsc};
 use kinetube::app::{App, Effect, Key, LogKind, Msg, PlayerId, QueueEntry, Saved, TICK_MS};
 use kinetube::look::Look;
 use kinetube::saved;
-use kinetube::domain::Mode;
+use kinetube::domain::{Mode, Tv};
+use kinetube::tv::TvPlayer;
 use kinetube::player::{self, Backend, Ipc};
 use kinetube::ui::{self, View};
 use kinetube::ytdlp::YtDlp;
@@ -85,6 +86,7 @@ async fn run(
         look: load_look(),
         queue: load_queue(),
         quality: saved::parse_quality(&read_state("quality")),
+        tv: saved::parse_tv(&read_state("tv")),
     });
     let player_name = match *rt.backend {
         Backend::Iina(_) => "IINA",
@@ -303,6 +305,25 @@ impl Runtime {
                 let backend = self.backend.clone();
                 tokio::spawn(player_task(player, backend, stream, title, mode, start, prx, tx));
             }
+            Effect::StartTvPlayer { player, tv, stream, title, start } => {
+                report(&tx, LogKind::Info, format!("TV player {}: start “{title}” on {}", player.0, tv.address));
+                let (ptx, prx) = mpsc::unbounded_channel();
+                self.players.insert(player, ptx);
+                // ECP calls block, so the TV Player gets a thread of its own.
+                std::thread::spawn(move || tv_task(player, tv, stream, title, start, prx, tx));
+            }
+            Effect::FindTvs => {
+                tokio::task::spawn_blocking(move || {
+                    report(&tx, LogKind::Info, "looking for Rokus on the network".into());
+                    let found = kinetube::tv::discover(Duration::from_secs(3));
+                    for f in &found {
+                        let app = if f.has_app { "kinetube app installed" } else { "developer mode off" };
+                        report(&tx, LogKind::Info, format!("found {} at {} ({app})", f.name, f.tv.address));
+                    }
+                    let _ = tx.send(Msg::TvsFound(found));
+                });
+            }
+            Effect::SaveTv(tv) => save_state("tv", "the TV", &saved::tv_text(&tv)),
             Effect::OpenUrl(url) => {
                 let opener = if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
                 let _ = std::process::Command::new(opener)
@@ -400,6 +421,74 @@ async fn player_task(
         }
     }
     let _ = std::fs::remove_file(&socket);
+}
+
+/// Owns one TV Player, on a thread of its own: checks the TV answers, turns
+/// it on and opens the kinetube app, then runs its commands in order.
+/// Quitting kinetube sends the TV nothing, so it finishes its Video.
+fn tv_task(
+    player: PlayerId,
+    tv: Tv,
+    stream: String,
+    title: String,
+    start: Option<f64>,
+    mut cmds: mpsc::UnboundedReceiver<PlayerCmd>,
+    tx: mpsc::UnboundedSender<Msg>,
+) {
+    let started = TvPlayer::connect(&tv).and_then(|mut p| p.start(&stream, &title, start).map(|_| p));
+    let mut tvp = match started {
+        Ok(p) => {
+            let _ = tx.send(Msg::PlayerStarted { player, result: Ok(()) });
+            p
+        }
+        Err(e) => {
+            let e = format!("{e:#}");
+            report(&tx, LogKind::Err, format!("TV player {} failed to start: {e}", player.0));
+            let _ = tx.send(Msg::PlayerStarted { player, result: Err(e) });
+            return;
+        }
+    };
+    report(&tx, LogKind::Ok, format!("TV player {} started", player.0));
+    let (mut was_ended, mut was_stopped) = (false, false);
+    while let Some(PlayerCmd::Effect(e)) = cmds.blocking_recv() {
+        let what = format!("{e:?}");
+        if let Some(cmd) = describe(&e) {
+            report(&tx, LogKind::Info, format!("TV player {} → {cmd}", player.0));
+        }
+        let r = match e {
+            Effect::Load { stream, title, start, .. } => tvp.load(&stream, &title, start),
+            Effect::TogglePause(_) => tvp.toggle_pause(),
+            Effect::Stop(_) => tvp.stop(),
+            Effect::Seek(_, s) => tvp.seek(s),
+            Effect::PollStatus(_) => {
+                let result = tvp.status().map_err(|e| format!("{e:#}"));
+                let closed = result.is_err();
+                let (ended, stopped) = result.as_ref().map_or((false, false), |s| (s.ended, s.stopped));
+                if ended && !was_ended {
+                    report(&tx, LogKind::Info, format!("TV player {}: Video ended", player.0));
+                }
+                if stopped && !was_stopped {
+                    report(&tx, LogKind::Warn, format!("TV player {}: the kinetube app exited", player.0));
+                }
+                (was_ended, was_stopped) = (ended, stopped);
+                let _ = tx.send(Msg::PlayerStatus { player, result });
+                if closed {
+                    report(&tx, LogKind::Warn, format!("TV player {}: the TV stopped answering", player.0));
+                    break;
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        };
+        if let Err(err) = &r {
+            log(&format!("TV player {}: {} failed: {err:#}", player.0, truncate(&what, 120)));
+            let _ = tx.send(Msg::Log { text: format!("TV player {}: command failed: {err:#}", player.0), kind: LogKind::Err });
+            if tvp.status().is_err() {
+                let _ = tx.send(Msg::PlayerStatus { player, result: Err("the TV stopped answering".into()) });
+                break;
+            }
+        }
+    }
 }
 
 /// A Player command as the Log shows it. Polls are not shown.

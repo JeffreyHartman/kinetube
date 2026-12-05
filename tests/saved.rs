@@ -88,3 +88,19 @@ fn a_missing_or_damaged_quality_file_reads_as_1080p() {
     assert_eq!(saved::parse_quality("quality = 4k\n"), Quality::P1080);
     assert_eq!(saved::parse_quality("\u{0}garbage"), Quality::P1080);
 }
+
+#[test]
+fn a_saved_tv_reads_back_the_same() {
+    use kinetube::domain::Tv;
+    let tv = Tv { address: "192.168.1.172:8060".into(), serial: "X026009ABC12".into() };
+    assert_eq!(saved::tv_text(&tv), "address = 192.168.1.172:8060\nserial = X026009ABC12\n");
+    assert_eq!(saved::parse_tv(&saved::tv_text(&tv)), Some(tv));
+}
+
+#[test]
+fn a_missing_or_damaged_tv_file_reads_as_no_tv() {
+    assert_eq!(saved::parse_tv(""), None);
+    assert_eq!(saved::parse_tv("address = 192.168.1.172:8060\n"), None, "no serial number");
+    assert_eq!(saved::parse_tv("serial = X1\n"), None, "no address");
+    assert_eq!(saved::parse_tv("\u{0}garbage"), None);
+}

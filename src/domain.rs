@@ -142,3 +142,14 @@ pub struct Tv {
     pub address: String,
     pub serial: String,
 }
+
+/// A Roku that answered a scan of the home network.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FoundTv {
+    pub tv: Tv,
+    /// The name set on the Roku, such as "Living Room".
+    pub name: String,
+    /// The kinetube app is installed, so it can be a TV Player. Without
+    /// developer mode it cannot be.
+    pub has_app: bool,
+}

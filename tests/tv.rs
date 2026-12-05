@@ -239,3 +239,11 @@ fn a_saved_tv_that_does_not_answer_or_is_another_device_fails_to_connect() {
     let gone = Tv { address: "127.0.0.1:9".into(), serial: SERIAL.into() };
     assert!(TvPlayer::connect(&gone).is_err());
 }
+
+#[test]
+fn the_apps_query_tells_whether_the_kinetube_app_is_installed() {
+    let apps = "<apps>\n\t<app id=\"12\" type=\"appl\" version=\"5.1.0\">Netflix</app>\n\t<app id=\"dev\" type=\"appl\" version=\"0.2.1\">kinetube</app>\n</apps>\n";
+    assert!(kinetube::tv::has_kinetube_app(apps));
+    assert!(!kinetube::tv::has_kinetube_app("<apps>\n\t<app id=\"dev\" type=\"appl\" version=\"1.0.0\">Some other test app</app>\n</apps>\n"));
+    assert!(!kinetube::tv::has_kinetube_app("ECP command not allowed in Limited mode."));
+}

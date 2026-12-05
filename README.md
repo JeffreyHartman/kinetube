@@ -29,6 +29,7 @@ Press `?` inside the app for the full list.
 | `Enter` / `l` | Play / listen (audio only) |
 | `a` / `A` | Add to the Queue / add as audio only |
 | `P` / `p` | Play in a new player window / switch between players |
+| `t` | Play on the Roku TV (Watch only; needs the kinetube app from `roku/` sideloaded) |
 | `Space` `n` `←` `→` | Pause, next, seek 10 s |
 | `c` | Open the selected video's channel |
 | `o` / `y` | Open in browser / copy link |

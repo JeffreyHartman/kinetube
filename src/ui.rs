@@ -588,7 +588,12 @@ fn draw_queue_keys(f: &mut Frame, area: Rect, th: &Palette) {
 
 fn draw_bar(f: &mut Frame, area: Rect, app: &App, frame: u64, th: &Palette, ticker: Option<&LogLine>) {
     let rows: Vec<Rect> = Split::vertical(vec![Constraint::Length(1); area.height as usize]).split(area).to_vec();
+    let on_tv = if app.active_is_tv() { "  · on the TV" } else { "" };
     let np = match app.now_playing() {
+        Some(s) if s.stopped => Line::from(vec![
+            Span::styled(" ■ ", Style::new().fg(th.accent).bold()),
+            Span::styled("The kinetube app on the TV is closed. The next play opens it.", th.dim()),
+        ]),
         Some(s) => {
             let icon = if s.paused { "⏸" } else { "▶" };
             let pos = s.position.map(|p| fmt_duration(p as u64)).unwrap_or_else(|| "--:--".into());
@@ -603,6 +608,7 @@ fn draw_bar(f: &mut Frame, area: Rect, app: &App, frame: u64, th: &Palette, tick
             if left > 0 {
                 spans.push(Span::styled(format!("  · {left} in the Queue"), th.dim()));
             }
+            spans.push(Span::styled(on_tv, th.dim()));
             if pn > 1 {
                 spans.push(Span::styled(format!("  · player {pi}/{pn}"), th.dim()));
             }
@@ -610,7 +616,8 @@ fn draw_bar(f: &mut Frame, area: Rect, app: &App, frame: u64, th: &Palette, tick
         }
         None if app.active_player().is_some() => {
             let s = SPINNER[(frame / 5) as usize % SPINNER.len()];
-            Line::from(Span::styled(format!(" {s} starting player…"), th.dim()))
+            let what = if app.active_is_tv() { "starting the TV" } else { "starting player" };
+            Line::from(Span::styled(format!(" {s} {what}…"), th.dim()))
         }
         None => Line::from(Span::styled(" Nothing playing", th.dim())),
     };
@@ -631,7 +638,7 @@ fn draw_bar(f: &mut Frame, area: Rect, app: &App, frame: u64, th: &Palette, tick
             Line::from(Span::styled(format!(" {s} finding stream…"), Style::new().fg(th.warn)))
         }
         None => Line::from(Span::styled(
-            " Enter play · l listen · a queue · P new player · c channel · / filter · s search · Space pause · n next",
+            " Enter play · l listen · a queue · t TV · P new player · / filter · s search · Space pause · n next",
             th.dim(),
         )),
     };
@@ -647,6 +654,7 @@ fn draw_help(f: &mut Frame, th: &Palette) {
         ("Play", "Enter · l listen (audio only)"),
         ("Queue", "a add · A add in Listen · 5 Queue tab (Enter start here · d remove · C clear)"),
         ("New player", "P play in another window · p switch Active Player"),
+        ("TV", "t play on the Roku TV (Watch only)"),
         ("Player", "Space pause · n next · ← → seek 10s"),
         ("Channel", "c open the selected Video's Channel"),
         ("Links", "o open in browser · y copy link"),

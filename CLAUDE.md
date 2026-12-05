@@ -2,7 +2,7 @@
 
 The package is `kinetube`; the command it installs is `kine`.
 
-A full-screen terminal YouTube client in Rust. yt-dlp does all YouTube work except two plain HTTP fetches: thumbnails, and Details from the watch page (`docs/adr/0003`). Playback runs in IINA (macOS) or mpv (Linux), controlled over mpv's IPC socket. It's an early prototype, but every feature in the help screen works.
+A full-screen terminal YouTube client in Rust. yt-dlp does all YouTube work except two plain HTTP fetches: thumbnails, and Details from the watch page (`docs/adr/0003`). Playback runs in IINA (macOS) or mpv (Linux), controlled over mpv's IPC socket, or on a Roku TV through a small sideloaded app in `roku/`, controlled over ECP (`docs/adr/0004`). It's an early prototype, but every feature in the help screen works.
 
 Use the domain words from `GLOSSARY.md` in code, tests and messages. Filter and Search mean different things there; keep them separate.
 
@@ -16,6 +16,7 @@ An Elm-style loop:
 - `src/watchpage.rs` gets Details from the watch page HTML in under a second, without the 7–15 s yt-dlp lookup.
 - `src/thumbs.rs` downloads thumbnails, picks the terminal image protocol (`thumbs::picker`), and draws iTerm2 thumbnails (`thumbs::Iterm2Image`).
 - `src/player.rs` launches Players and speaks the mpv JSON IPC protocol; see `docs/adr/0001`.
+- `src/tv.rs` is the TV Player: it finds Rokus (SSDP), starts the kinetube app, sends it commands and reads Now Playing over ECP on port 8060. Its calls block, so `main.rs` gives each TV Player a thread. `roku/` is the Roku app (BrightScript), reinstalled by hand (steps in a comment on issue #3).
 - `src/look.rs` names the Themes and Layouts and reads and writes the saved Look. `src/ui.rs` maps each Theme to its colors (`Palette`) and each Layout to a screen split.
 - `src/ui.rs` draws `App` state with ratatui and never changes it. In iTerm2, a thumbnail is the original JPEG, and iTerm2 scales it (`thumbs::Iterm2Image`). Elsewhere thumbnails render through ratatui-image, which detects Kitty or Sixel support and falls back to colored blocks.
 
@@ -26,7 +27,7 @@ Time inside `app.rs` is counted in `Msg::Tick`s (100 ms). Prefetch, Now Playing 
 1. Name the behavior with glossary terms. If a new concept appears, add it to `GLOSSARY.md` first.
 2. Write a failing test at one of the seams below, then make it pass. One test, then its code, then the next test.
 3. New behavior is a new `Msg` arm or key in `app.rs`, plus an `Effect` if it needs I/O. Only `main.rs` performs `Effect`s.
-4. Done when `cargo test` passes, `cargo build` shows no warnings, and `cargo install --path .` has put the new build at `~/.cargo/bin/kine`. The user starts `kine` from there, so a change counts as shipped only once it is installed. For changes to yt-dlp or Player code, `cargo run --example smoke` must also pass. It needs network, a YouTube login in the browser and IINA or mpv, so it runs by hand, not in CI.
+4. Done when `cargo test` passes, `cargo build` shows no warnings, and `cargo install --path .` has put the new build at `~/.cargo/bin/kine`. The user starts `kine` from there, so a change counts as shipped only once it is installed. For changes to yt-dlp or Player code, `cargo run --example smoke` must also pass. It needs network, a YouTube login in the browser and IINA or mpv, so it runs by hand, not in CI. For changes to the TV Player or `roku/`, `cargo run --example tv` must pass on the real TV.
 
 ## Test seams
 
@@ -36,6 +37,7 @@ Time inside `app.rs` is counted in `Msg::Tick`s (100 ms). Prefetch, Now Playing 
 | watch page HTML → Details | `tests/watchpage.rs` | YouTube page layout changes |
 | `App::update` | `tests/app.rs` | every behavior: keys, tabs, Filter/Search, Prefetch, play/Queue/Players, Channels |
 | mpv IPC | `tests/player.rs` | protocol mistakes, checked against a fake mpv on a real Unix socket |
+| TV over ECP | `tests/tv.rs` | wrong ECP paths or parameters (power on, launch with a position, pause, seek, stop), Now Playing misread from `query/media-player`, an exited app; checked against a fake Roku HTTP server on a local port |
 | iTerm2 thumbnail → escape sequence | `tests/thumbs.rs` | a malformed image sequence, or ratatui drawing over the image |
 
 Screen drawing and the real yt-dlp and Player processes have no automated tests. Examples cover them by hand:
@@ -43,6 +45,7 @@ Screen drawing and the real yt-dlp and Player processes have no automated tests.
 - `cargo run --example render` draws the main screens with fixture data and prints them as text. Run it after any `ui.rs` change and read the output.
 - `cargo run --example smoke` runs real yt-dlp and a real Player: Home, two lookups, start, load in its place, stop and the reported end of the Video.
 - `cargo run --example resolve -- <id>` and `--example details -- <id>` run one lookup the way the app does and print the result or the error.
+- `cargo run --example tv [-- <id>]` scans for Rokus, starts the kinetube app on the TV, plays one Video, pauses, seeks and prints Now Playing. It turns the TV on, so run it only when nobody is watching.
 - `cargo run --example thumbcheck` must run in a real terminal. It prints the detected image protocol and draws one thumbnail.
 
 ## Debugging
@@ -65,7 +68,7 @@ On Linux, `Backend::detect` falls back to mpv, and cookies default to Firefox.
 
 ## Settings
 
-The Look (Theme and Layout) is state, not a setting. `T` and `L` change it, and `main.rs` saves it to `~/.local/state/kinetube/look` (or `$XDG_STATE_HOME/kinetube/look`) and reads it at startup. To add a Theme or Layout, add a variant to `look.rs`, then its `Palette` or screen split in `ui.rs`. The Queue is state too: `App` emits `Effect::SaveQueue` after every Queue change, `main.rs` writes it to `queue` in the same folder, and `saved.rs` holds the file format. So is the Quality: `Q` picks it, `Effect::SaveQuality` saves it to `quality`, and `Resolved::stream` picks the Watch Stream for it.
+The Look (Theme and Layout) is state, not a setting. `T` and `L` change it, and `main.rs` saves it to `~/.local/state/kinetube/look` (or `$XDG_STATE_HOME/kinetube/look`) and reads it at startup. To add a Theme or Layout, add a variant to `look.rs`, then its `Palette` or screen split in `ui.rs`. The Queue is state too: `App` emits `Effect::SaveQueue` after every Queue change, `main.rs` writes it to `queue` in the same folder, and `saved.rs` holds the file format. So is the Quality: `Q` picks it, `Effect::SaveQuality` saves it to `quality`, and `Resolved::stream` picks the Watch Stream for it. So is the TV: the first `t` scans the network, and `Effect::SaveTv` saves the chosen TV (address and serial number) to `tv`. A saved TV that does not answer is scanned for again.
 
 Settings are environment variables only: `KINE_BROWSER` (cookie source), `KINE_YTDLP` (defaults in `YtDlp::from_env`), and `KINE_IMAGES` (`iterm`, `kitty`, `sixel` or `blocks`; see `thumbs::picker`). iTerm2 answers the Kitty graphics query but draws nothing, so iTerm2 is always forced to its own protocol.
 
