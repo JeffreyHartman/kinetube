@@ -36,7 +36,7 @@
 
 **Active Player**: the Player that play, Queue and transport commands go to. The most recently started Player becomes the Active Player.
 
-**Queue**: the ordered list of Videos still to watch. kinetube has one Queue, kept between runs. Starting the Queue plays it on the Active Player, and when one Video ends, the next one starts. After the last Video the Queue stops; it does not start again from the top. A Video leaves the Queue when it ends or is skipped. A half-watched Video resumes at its Resume position. Playing a Video right away does not change the Queue; when that Video ends, the Queue continues if it was playing. Not a YouTube playlist.
+**Queue**: the ordered list of Videos still to watch. kinetube has one Queue, kept between runs. Starting the Queue plays it on the Active Player, and when one Video ends, the next one starts. After the last Video the Queue stops; it does not start again from the top. A Video leaves the Queue when it ends or is skipped. A half-watched Video resumes at its Resume position. Playing a Video right away does not change the Queue; when that Video ends, the Queue continues if it was playing or a Video was added to it meanwhile. Playing a Video right away that is in the Queue plays it as its Queue entry, from its Resume position. The Queue tab shows how much of each Video was played, out of its length. Not a YouTube playlist.
 
 **Resume position**: where a Queue Video stopped before its end, kept with its Queue entry and saved with the Queue. It is taken from Now Playing when the Video is interrupted: by a Video played right away, by starting the Queue at another row, by a Player that closes, or by quitting kinetube. The next start of the Queue on that entry starts there.
 

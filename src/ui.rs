@@ -573,28 +573,32 @@ fn draw_queue(f: &mut Frame, area: Rect, app: &App, th: &Palette) {
     }
     let playing = app.queue_playing_row();
     let finding = app.queue_finding_stream();
+    let times: Vec<String> = (0..queue.len()).map(|i| queue_time(&queue[i].video, app.queue_played(i))).collect();
+    let time_width = times.iter().map(|t| t.chars().count()).max().unwrap_or(0) as u16;
     let rows: Vec<Row> = queue
         .iter()
+        .zip(times)
         .enumerate()
-        .map(|(i, e)| {
+        .map(|(i, (e, time))| {
             // Marks go before the title, which the pane may cut off.
             let listen = if e.mode == Mode::Listen { "Listen · " } else { "" };
             let title = &e.video.title;
+            let time = Cell::from(Line::from(time).right_aligned());
             if Some(i) == finding {
-                Row::new(vec![Cell::from(format!("…  {}. finding stream · {listen}{title}", i + 1))])
+                Row::new(vec![Cell::from(format!("…  {}. finding stream · {listen}{title}", i + 1)), time])
                     .style(Style::new().fg(th.warn))
             } else if Some(i) == playing {
-                Row::new(vec![Cell::from(format!("♪  {}. {listen}{title}", i + 1))])
+                Row::new(vec![Cell::from(format!("♪  {}. {listen}{title}", i + 1)), time])
                     .style(Style::new().fg(th.accent))
             } else {
-                Row::new(vec![Cell::from(format!("   {}. {listen}{title}", i + 1))])
+                Row::new(vec![Cell::from(format!("   {}. {listen}{title}", i + 1)), time.style(th.dim())])
             }
         })
         .collect();
     let asking = app.input_mode() == InputMode::ClearQueue;
     let [rows_area, ask_area] =
         Split::vertical([Constraint::Min(1), Constraint::Length(if asking { 1 } else { 0 })]).areas(inner);
-    let table = Table::new(rows, [Constraint::Fill(1)])
+    let table = Table::new(rows, [Constraint::Fill(1), Constraint::Length(time_width)])
         .row_highlight_style(Style::new().bg(th.select_bg).bold())
         .highlight_symbol(th.cursor);
     let mut state = TableState::default().with_selected(Some(app.cursor()));
@@ -734,6 +738,17 @@ fn truncate(s: &str, max: usize) -> String {
     } else {
         let t: String = s.chars().take(max.saturating_sub(1)).collect();
         format!("{t}…")
+    }
+}
+
+/// "played/length" for a Queue row, such as "2:32/3:31". A Video never
+/// started shows "0:00/3:31"; a live one shows "live".
+fn queue_time(video: &Video, played: Option<f64>) -> String {
+    let played = fmt_duration(played.unwrap_or(0.0).max(0.0) as u64);
+    match video.duration {
+        _ if video.live => "live".into(),
+        Some(d) => format!("{played}/{}", fmt_duration(d)),
+        None => played,
     }
 }
 

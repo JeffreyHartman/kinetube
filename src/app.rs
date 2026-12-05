@@ -301,7 +301,8 @@ enum Playing {
     /// entry's Stream.
     Queue,
     /// A Video played right away. When it ends, the Queue continues at
-    /// `queue_row` if `then_queue`; otherwise the Player stops.
+    /// `queue_row` if `then_queue` (the Queue was playing, or a Video was
+    /// added to it since); otherwise the Player stops.
     RightAway { then_queue: bool },
 }
 
@@ -619,6 +620,16 @@ impl App {
     /// The Queue row whose Video is playing.
     pub fn queue_playing_row(&self) -> Option<usize> {
         (self.playing == Playing::Queue && self.queue_waits_for.is_none()).then_some(self.queue_row)
+    }
+
+    /// Seconds of the Video at Queue `row` already watched: Now Playing for
+    /// the row that plays, its Resume position for the others.
+    pub fn queue_played(&self, row: usize) -> Option<f64> {
+        if self.queue_playing_row() == Some(row) {
+            let sent = self.last_sent.as_ref()?;
+            return self.players.iter().find(|p| p.id == sent.player)?.position();
+        }
+        self.queue.get(row)?.resume
     }
 
     /// The Queue row whose turn has come but whose Stream is still being
@@ -1234,8 +1245,10 @@ impl App {
     }
 
     /// Play a Video right away. The Queue is left alone, and continues after
-    /// this Video if it was playing. `scanned` tells whether the network was
-    /// already scanned for the TV this play waits for.
+    /// this Video if it was playing. A Video that is in the Queue plays as
+    /// its Queue entry instead: from its Resume position, and the Queue
+    /// continues after it. `scanned` tells whether the network was already
+    /// scanned for the TV this play waits for.
     ///
     /// A Queue Video interrupted on another Player (`P`, `t`) stops there,
     /// so the Queue plays in one place only; it resumes where it stopped.
@@ -1246,11 +1259,19 @@ impl App {
         let then_queue = self.queue_playing();
         let queue_player = self.queue_playing_row().and(self.last_sent.as_ref()).map(|l| l.player);
         self.keep_resume_position();
-        let mut fx = self.send(&p.video, p.mode, p.target, None);
+        let entry = self.queue.iter().position(|e| e.video.id == p.video.id);
+        let start = entry.and_then(|i| self.queue[i].resume);
+        let mut fx = self.send(&p.video, p.mode, p.target, start);
         if fx.is_empty() {
             return fx;
         }
-        self.playing = Playing::RightAway { then_queue };
+        self.playing = match entry {
+            Some(i) => {
+                self.queue_row = i;
+                Playing::Queue
+            }
+            None => Playing::RightAway { then_queue },
+        };
         self.queue_waits_for = None;
         if let Some(started) = fx.iter().find_map(|e| match e {
             Effect::StartTvPlayer { player, .. } => Some(*player),
@@ -1371,16 +1392,25 @@ impl App {
     }
 
     /// Add the selected Video to the Queue. When nothing plays, this starts
-    /// the Queue from the top.
+    /// the Queue from the top. During a Video played right away, the Queue
+    /// continues after that Video.
     fn add_to_queue(&mut self, mode: Mode) -> Vec<Effect> {
         let Some(video) = self.selected().cloned() else { return vec![] };
         self.message = Some(format!("Added to the Queue: {}", video.title));
         self.queue_mut().push(QueueEntry { video, mode, resume: None });
-        if self.playing == Playing::Nothing {
-            self.queue_row = 0;
-            self.play_queue()
-        } else {
-            vec![]
+        match self.playing {
+            Playing::Nothing => {
+                self.queue_row = 0;
+                self.play_queue()
+            }
+            Playing::RightAway { then_queue: false } => {
+                self.playing = Playing::RightAway { then_queue: true };
+                // A Queue that ran out stopped past its last row: it goes
+                // on at the Video just added.
+                self.queue_row = self.queue_row.min(self.queue.len() - 1);
+                vec![]
+            }
+            _ => vec![],
         }
     }
 

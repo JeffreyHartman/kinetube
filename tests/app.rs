@@ -243,8 +243,8 @@ fn a_new_search_replaces_the_old_results() {
 
 // ---- Prefetch, play, Queue, Players ----------------------------------------
 
-use kinetube::app::{DetailsState, PlayerId};
-use kinetube::domain::{Details, Mode, Play, Quality, Resolved, WatchStream};
+use kinetube::app::{DetailsState, PlayerId, Saved};
+use kinetube::domain::{Details, Mode, Play, Quality, QueueEntry, Resolved, Tv, WatchStream};
 use kinetube::player::Status;
 
 const P1: PlayerId = PlayerId(1);
@@ -854,8 +854,36 @@ fn after_an_enter_video_the_queue_continues_if_it_was_playing() {
 }
 
 #[test]
-fn after_an_enter_video_the_player_stops_if_the_queue_was_not_playing() {
+fn videos_added_during_an_enter_video_play_after_it() {
     let mut app = queue_b2_c3_while_a1_plays();
+    assert_eq!(no_saves(ended(&mut app, P1, "a1", Mode::Watch)), vec![load(P1, "b2", "Rainy jazz cafe", Mode::Watch)]);
+    assert_eq!(queue_ids(&app), vec!["b2", "c3"]);
+    assert_eq!(app.queue_playing_row(), Some(0));
+}
+
+#[test]
+fn n_during_an_enter_video_plays_the_videos_added_during_it() {
+    let mut app = queue_b2_c3_while_a1_plays();
+    assert_eq!(no_saves(press(&mut app, "n")), vec![load(P1, "b2", "Rainy jazz cafe", Mode::Watch)]);
+}
+
+/// The Queue b2, c3 saved by an earlier run, and a1 played with Enter.
+fn a1_played_with_a_saved_queue() -> App {
+    let queue = vec![
+        QueueEntry { video: video("b2", "Rainy jazz cafe", "Cafe Music"), mode: Mode::Watch, resume: None },
+        QueueEntry { video: video("c3", "Synthwave for coding", "Neon"), mode: Mode::Watch, resume: None },
+    ];
+    let (mut app, _) = App::with_saved(Saved { queue, ..Default::default() });
+    app.update(Msg::FeedLoaded { feed: Feed::Home, result: Ok(three()) });
+    resolve_ok(&mut app, "a1");
+    key(&mut app, Key::Enter);
+    app.update(Msg::PlayerStarted { player: P1, result: Ok(()) });
+    app
+}
+
+#[test]
+fn after_an_enter_video_the_player_stops_if_the_queue_was_not_playing() {
+    let mut app = a1_played_with_a_saved_queue();
     assert_eq!(ended(&mut app, P1, "a1", Mode::Watch), vec![]);
     assert_eq!(queue_ids(&app), vec!["b2", "c3"]);
     assert_eq!(app.queue_playing_row(), None);
@@ -863,10 +891,59 @@ fn after_an_enter_video_the_player_stops_if_the_queue_was_not_playing() {
 
 #[test]
 fn n_during_an_enter_video_stops_the_player_if_the_queue_was_not_playing() {
-    let mut app = queue_b2_c3_while_a1_plays();
+    let mut app = a1_played_with_a_saved_queue();
     assert_eq!(press(&mut app, "n"), vec![Effect::Stop(P1)]);
     assert_eq!(queue_ids(&app), vec!["b2", "c3"]);
     assert_eq!(press(&mut app, "n"), vec![], "nothing plays any more");
+}
+
+/// The Queue a1 (stopped 40 s in), b2, saved by an earlier run, with
+/// every Video resolved.
+fn saved_queue_a1_half_watched_b2(tv: Option<Tv>) -> App {
+    let queue = vec![
+        QueueEntry { video: video("a1", "Lofi beats to study to", "Lofi Girl"), mode: Mode::Watch, resume: Some(40.0) },
+        QueueEntry { video: video("b2", "Rainy jazz cafe", "Cafe Music"), mode: Mode::Watch, resume: None },
+    ];
+    let (mut app, _) = App::with_saved(Saved { queue, tv, ..Default::default() });
+    app.update(Msg::FeedLoaded { feed: Feed::Home, result: Ok(three()) });
+    for id in ["a1", "b2", "c3"] {
+        resolve_ok(&mut app, id);
+    }
+    app
+}
+
+#[test]
+fn enter_on_a_queued_video_plays_its_queue_entry_from_its_resume_position() {
+    let mut app = saved_queue_a1_half_watched_b2(None);
+    let fx = key(&mut app, Key::Enter);
+    assert_eq!(fx, vec![Effect::StartPlayer { player: P1, play: Play { stream: stream("a1", Mode::Watch), title: "Lofi beats to study to".into(), mode: Mode::Watch, start: Some(40.0) } }]);
+    app.update(Msg::PlayerStarted { player: P1, result: Ok(()) });
+    assert_eq!(app.queue_playing_row(), Some(0));
+    assert_eq!(no_saves(ended(&mut app, P1, "a1", Mode::Watch)), vec![load(P1, "b2", "Rainy jazz cafe", Mode::Watch)]);
+    assert_eq!(queue_ids(&app), vec!["b2"], "a1 played to its end and left the Queue");
+}
+
+#[test]
+fn each_queue_row_knows_how_much_of_its_video_was_played() {
+    let mut app = saved_queue_a1_half_watched_b2(None);
+    assert_eq!(app.queue_played(0), Some(40.0), "its Resume position");
+    assert_eq!(app.queue_played(1), None, "never started");
+    press(&mut app, "5");
+    key(&mut app, Key::Enter);
+    app.update(Msg::PlayerStarted { player: P1, result: Ok(()) });
+    assert_eq!(app.queue_played(0), Some(40.0), "no poll yet: where it was sent to start");
+    at(&mut app, P1, "a1", Mode::Watch, 72.5);
+    assert_eq!(app.queue_played(0), Some(72.5), "the playing row follows Now Playing");
+}
+
+#[test]
+fn t_on_a_queued_video_plays_its_queue_entry_on_the_tv() {
+    let mut app = saved_queue_a1_half_watched_b2(Some(living_room()));
+    let fx = press(&mut app, "t");
+    assert_eq!(fx, vec![Effect::StartTvPlayer { player: P1, tv: living_room(), play: Play { stream: stream("a1", Mode::Watch), title: "Lofi beats to study to".into(), mode: Mode::Watch, start: Some(40.0) } }]);
+    app.update(Msg::PlayerStarted { player: P1, result: Ok(()) });
+    assert_eq!(no_saves(press(&mut app, "n")), vec![load(P1, "b2", "Rainy jazz cafe", Mode::Watch)]);
+    assert_eq!(queue_ids(&app), vec!["b2"]);
 }
 
 #[test]
@@ -1152,8 +1229,6 @@ fn ctrl_c_quits_and_saves_like_q() {
     assert_eq!(saves(&fx), vec![vec!["a1".to_string()]]);
 }
 
-use kinetube::app::Saved;
-use kinetube::domain::QueueEntry;
 
 /// The Queue saves among `fx`, as the Video IDs each one saves.
 fn saves(fx: &[Effect]) -> Vec<Vec<String>> {
@@ -1502,7 +1577,7 @@ fn the_picker_knows_how_tall_the_playing_video_goes() {
 
 // ---- the TV Player -----------------------------------------------------------
 
-use kinetube::domain::{FoundTv, Tv};
+use kinetube::domain::FoundTv;
 
 fn living_room() -> Tv {
     Tv { address: "192.168.1.172:8060".into(), serial: "X026009ABC12".into() }
