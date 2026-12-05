@@ -28,6 +28,10 @@ pub struct Status {
     /// The Player is open but plays nothing: the TV's kinetube app exited
     /// (Home or Back on the remote). `stream` is the one it stopped on. The
     /// next play starts the app again.
+    ///
+    /// Only a TV Player sets this. A window Player has no such state: when
+    /// its window closes, its socket closes too, and `status` fails, which
+    /// the app treats as a closed Player.
     pub stopped: bool,
 }
 
@@ -154,6 +158,7 @@ impl Ipc {
         let paused = c.property("pause").await?.and_then(|v| v.as_bool()).unwrap_or(false);
         let stream = c.property("path").await?.and_then(|v| v.as_str().map(String::from));
         let ended = c.property("eof-reached").await?.and_then(|v| v.as_bool()).unwrap_or(false);
+        // A window is never `stopped`: closing it closes this socket.
         Ok(Status { title, position, duration, paused, stream, ended, stopped: false })
     }
 }
