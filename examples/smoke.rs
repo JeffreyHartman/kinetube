@@ -3,12 +3,14 @@
 //!
 //!     cargo run --example smoke
 //!
-//! Loads Home, resolves two Videos (the second as a Prefetch, under nice), starts a Player in Listen mode, queues the
-//! second Video, prints Now Playing, then closes the Player.
+//! Loads Home, resolves two Videos (the second as a Prefetch, under nice),
+//! starts a Player in Listen, loads the second Video in its place (kinetube
+//! holds the Queue, the Player plays one Video), prints Now Playing, stops
+//! the Player and checks that it reports the end of the Video, then closes it.
 
 use std::time::{Duration, Instant};
 use kinetube::domain::{Feed, Mode};
-use kinetube::player::{self, Backend, Placement};
+use kinetube::player::{self, Backend};
 use kinetube::ytdlp::YtDlp;
 
 #[tokio::main]
@@ -37,14 +39,20 @@ async fn main() -> anyhow::Result<()> {
     let t = Instant::now();
     let ipc = player::launch(&backend, &sock, a.listen.as_deref().unwrap(), &home[0].title, Mode::Listen).await?;
     println!("Player up in {:.1?}", t.elapsed());
-    ipc.load(b.listen.as_deref().unwrap(), &home[1].title, Mode::Listen, Placement::Queue).await?;
+    let s = ipc.status().await?;
+    anyhow::ensure!(s.stream.as_deref() == a.listen.as_deref(), "the first Video is not loaded");
+    ipc.load(b.listen.as_deref().unwrap(), &home[1].title, Mode::Listen).await?;
     tokio::time::sleep(Duration::from_secs(4)).await;
     let s = ipc.status().await?;
-    println!("Now Playing: {:?} at {:?}/{:?} paused={} queue={:?} pos={:?}",
-        s.title, s.position, s.duration, s.paused, s.queue, s.queue_pos);
-    ipc.next().await?;
-    tokio::time::sleep(Duration::from_secs(3)).await;
-    println!("After next: {:?}", ipc.status().await?.title);
+    println!("Now Playing: {:?} at {:?}/{:?} paused={} ended={}",
+        s.title, s.position, s.duration, s.paused, s.ended);
+    anyhow::ensure!(s.stream.as_deref() == b.listen.as_deref(), "Load did not replace the Video");
+    anyhow::ensure!(!s.ended, "the new Video reports an end already");
+    ipc.stop().await?;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let s = ipc.status().await?;
+    println!("After stop: {:?} paused={} ended={}", s.title, s.paused, s.ended);
+    anyhow::ensure!(s.ended, "the Player did not report the end of the Video");
     let _ = std::process::Command::new("sh")
         .arg("-c")
         .arg("echo '{\"command\":[\"quit\"]}' | nc -U -w 1 /tmp/kine-smoke.sock")

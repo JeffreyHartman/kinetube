@@ -34,6 +34,13 @@ fn main() {
     show("loading", &app);
 
     app.update(Msg::FeedLoaded { feed: Feed::Home, result: Ok(videos.clone()) });
+    // Nothing plays yet: a starts the Queue, and its Stream is looked up.
+    app.update(Msg::Key(Key::Char('a')));
+    app.update(Msg::Key(Key::Char('5')));
+    show("queue tab, no player, first entry finding its stream", &app);
+    app.update(Msg::Key(Key::Char('d')));
+    app.update(Msg::Key(Key::Char('1')));
+
     app.update(Msg::Key(Key::Char('j')));
     let id = app.selected().unwrap().id.clone();
     app.update(Msg::Resolved { id, result: Ok(resolved) });
@@ -45,8 +52,6 @@ fn main() {
             title: Some(videos[1].title.clone()),
             position: Some(83.0),
             duration: Some(3725.0),
-            queue: vec![videos[1].title.clone(), "Next up".into()],
-            queue_pos: Some(0),
             ..Default::default()
         }),
     });
@@ -59,11 +64,17 @@ fn main() {
     show("filtering", &app);
     app.update(Msg::Key(Key::Esc));
 
-    // A Queue addition still waiting on its Stream lookup.
+    // More Queue entries, one in Listen, while a Video played right away.
     app.update(Msg::Key(Key::Char('j')));
     app.update(Msg::Key(Key::Char('a')));
+    app.update(Msg::Key(Key::Char('j')));
+    app.update(Msg::Key(Key::Char('A')));
     app.update(Msg::Key(Key::Char('5')));
-    show("queue tab", &app);
+    show("queue tab, a Video played right away", &app);
+    // Start the Queue at row 1: its Stream is looked up first.
+    app.update(Msg::Key(Key::Char('j')));
+    app.update(Msg::Key(Key::Enter));
+    show("queue tab, row 2 finding its stream", &app);
 
     app.update(Msg::Key(Key::Char('?')));
     show("help", &app);
@@ -74,7 +85,7 @@ fn main() {
     for (text, kind) in [
         ("feed Home: 5 videos in 4.3s", LogKind::Ok),
         ("details jfKfPfyJRdk: watch page 704 ms", LogKind::Ok),
-        ("player 1 → append “Next up”", LogKind::Info),
+        ("player 1 → load Watch “Next up”", LogKind::Info),
     ] {
         app.update(Msg::Log { text: text.into(), kind });
     }

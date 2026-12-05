@@ -310,10 +310,8 @@ impl Runtime {
                 let player = match &other {
                     Effect::Load { player, .. }
                     | Effect::TogglePause(player)
-                    | Effect::Next(player)
+                    | Effect::Stop(player)
                     | Effect::Seek(player, _)
-                    | Effect::PlayIndex(player, _)
-                    | Effect::RemoveIndex(player, _)
                     | Effect::PollStatus(player) => *player,
                     _ => return,
                 };
@@ -354,21 +352,25 @@ async fn player_task(
         }
     };
     report(&tx, LogKind::Ok, format!("player {} started", player.0));
+    let mut was_ended = false;
     while let Some(PlayerCmd::Effect(e)) = cmds.recv().await {
         let what = format!("{e:?}");
         if let Some(cmd) = describe(&e) {
             report(&tx, LogKind::Info, format!("player {} → {cmd}", player.0));
         }
         let r = match e {
-            Effect::Load { stream, title, mode, at, .. } => ipc.load(&stream, &title, mode, at).await,
+            Effect::Load { stream, title, mode, .. } => ipc.load(&stream, &title, mode).await,
             Effect::TogglePause(_) => ipc.toggle_pause().await,
-            Effect::Next(_) => ipc.next().await,
+            Effect::Stop(_) => ipc.stop().await,
             Effect::Seek(_, s) => ipc.seek(s).await,
-            Effect::PlayIndex(_, i) => ipc.play_index(i).await,
-            Effect::RemoveIndex(_, i) => ipc.remove_index(i).await,
             Effect::PollStatus(_) => {
                 let result = ipc.status().await.map_err(|e| e.to_string());
                 let closed = result.is_err();
+                let ended = result.as_ref().is_ok_and(|s| s.ended);
+                if ended && !was_ended {
+                    report(&tx, LogKind::Info, format!("player {}: Video ended", player.0));
+                }
+                was_ended = ended;
                 let _ = tx.send(Msg::PlayerStatus { player, result });
                 if closed {
                     report(&tx, LogKind::Warn, format!("player {} closed", player.0));
@@ -393,13 +395,10 @@ async fn player_task(
 /// A Player command as the Log shows it. Polls are not shown.
 fn describe(e: &Effect) -> Option<String> {
     Some(match e {
-        Effect::Load { title, mode, at: player::Placement::Now, .. } => format!("replace {mode:?} “{title}”"),
-        Effect::Load { title, mode, .. } => format!("append {mode:?} “{title}”"),
+        Effect::Load { title, mode, .. } => format!("load {mode:?} “{title}”"),
         Effect::TogglePause(_) => "pause / resume".into(),
-        Effect::Next(_) => "next".into(),
+        Effect::Stop(_) => "stop".into(),
         Effect::Seek(_, s) => format!("seek {s:+.0}s"),
-        Effect::PlayIndex(_, i) => format!("play entry {}", i + 1),
-        Effect::RemoveIndex(_, i) => format!("remove entry {}", i + 1),
         _ => return None,
     })
 }

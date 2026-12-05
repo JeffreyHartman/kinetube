@@ -41,7 +41,7 @@ Time inside `app.rs` is counted in `Msg::Tick`s (100 ms). Prefetch, Now Playing 
 Screen drawing and the real yt-dlp and Player processes have no automated tests. Examples cover them by hand:
 
 - `cargo run --example render` draws the main screens with fixture data and prints them as text. Run it after any `ui.rs` change and read the output.
-- `cargo run --example smoke` runs real yt-dlp and a real Player: Home, two lookups, start, Queue, next.
+- `cargo run --example smoke` runs real yt-dlp and a real Player: Home, two lookups, start, load in its place, stop and the reported end of the Video.
 - `cargo run --example resolve -- <id>` and `--example details -- <id>` run one lookup the way the app does and print the result or the error.
 - `cargo run --example thumbcheck` must run in a real terminal. It prints the detected image protocol and draws one thumbnail.
 
