@@ -223,6 +223,8 @@ fn the_end_of_a_video_is_read_from_the_tv() {
     roku.reply("/query/media-player", PLAYING_HLS);
     assert!(!tv.status().unwrap().ended);
     roku.reply("/query/media-player", &PLAYING_HLS.replace("<position>83456 ms", "<position>3724600 ms"));
+    assert!(!tv.status().unwrap().ended, "the last second still plays");
+    roku.reply("/query/media-player", &PLAYING_HLS.replace("<position>83456 ms", "<position>3725000 ms"));
     assert!(tv.status().unwrap().ended, "the position reached the length");
     roku.reply("/query/media-player", "<player error=\"false\" state=\"close\"/>");
     assert!(tv.status().unwrap().ended, "an ended Video stays ended until the next load");
@@ -231,6 +233,20 @@ fn the_end_of_a_video_is_read_from_the_tv() {
     assert!(!tv.status().unwrap().ended, "a new load starts over");
     roku.reply("/query/media-player", &PLAYING_HLS.replace("state=\"play\"", "state=\"finished\""));
     assert!(tv.status().unwrap().ended, "the TV says it finished");
+}
+
+#[test]
+fn a_paused_or_live_video_at_its_length_has_not_ended() {
+    let roku = FakeRoku::start();
+    let mut tv = TvPlayer::connect(&roku.tv()).unwrap();
+    tv.load(STREAM, "Lofi", None).unwrap();
+    let at_length = PLAYING_HLS.replace("<position>83456 ms", "<position>3725000 ms");
+    roku.reply("/query/media-player", &paused(&at_length));
+    assert!(!tv.status().unwrap().ended, "paused on the last frame by the remote");
+    roku.reply("/query/media-player", &at_length.replace("<is_live>false", "<is_live>true"));
+    assert!(!tv.status().unwrap().ended, "a live stream's length keeps growing");
+    roku.reply("/query/media-player", &at_length);
+    assert!(tv.status().unwrap().ended);
 }
 
 #[test]

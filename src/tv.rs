@@ -153,8 +153,8 @@ impl TvPlayer {
     }
 
     /// Now Playing as the TV reports it; the remote's own buttons show up
-    /// here. The Video ended when the TV says it finished or its position
-    /// reached its length.
+    /// here. The Video ended when the TV says it finished, or when it plays
+    /// (not paused, not live) at a position that reached its length.
     pub fn status(&mut self) -> Result<Status> {
         let known = Status { title: self.title.clone(), stream: self.stream.clone(), ..Default::default() };
         if !self.app_open()? {
@@ -164,7 +164,10 @@ impl TvPlayer {
         let state = attr(&xml, "player", "state").unwrap_or("");
         let position = tag_text(&xml, "position").and_then(seconds);
         let duration = tag_text(&xml, "duration").and_then(seconds).filter(|d| *d > 0.0);
-        let at_end = matches!((position, duration), (Some(p), Some(d)) if p >= d - 1.0);
+        // A pause on the last frame (the remote) is no end, and a live
+        // stream's length grows as it plays, so neither ends by position.
+        let live = tag_text(&xml, "is_live") == Some("true");
+        let at_end = matches!((position, duration), (Some(p), Some(d)) if p >= d) && state == "play" && !live;
         if self.stream.is_some() && (state == "finished" || at_end) {
             self.ended = true;
         }
