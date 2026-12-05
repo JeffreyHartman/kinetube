@@ -17,11 +17,11 @@ On macOS, `Backend::Iina` launches IINA with `iina-cli` and controls it through 
 ## Consequences
 
 - IINA quirks the code works around:
-  - Loads can start paused. `Ipc::load(.., Placement::Now)` and `launch` send `set_property pause false`.
+  - Loads can start paused. `Ipc::load` and `launch` send `set_property pause false`.
   - `iina-cli` reads stdin when it is not a TTY. `launch` passes `--no-stdin`.
   - `iina-cli` rejects options that start with `--no-`. Pass `--mpv-<name>=no` instead.
   - IINA can only start with a file, so a Player launches with its first Stream instead of idle.
-  - IINA opens the socket *before* it loads that first file, and the load replaces the playlist. A Queue addition sent in that gap is lost. `player::wait_ready` holds `launch` until the first Video is in the Queue.
-  - mpv names a Queue entry by its Stream URL until the entry plays. `App` keeps a Stream→title map so the Queue tab shows titles.
+  - IINA opens the socket *before* it loads that first file, and that load replaces whatever was loaded in the gap. `player::wait_ready` holds `launch` until the first Video is loaded (`path` is set).
+  - Since ADR 0005, kinetube holds the Queue and sends one `loadfile ... replace` per Video. No playlist commands are sent. Both backends run with keep-open, so a Video that ends waits on its last frame and sets `eof-reached`, which Now Playing reports as the end of the Video.
 - Socket paths live in `/tmp`. macOS `$TMPDIR` is long, and Unix socket paths max out around 104 bytes.
 - If a future IINA drops socket support, the fallback is an mpv build that runs on macOS 14. Without one, kinetube loses Now Playing and the Queue on macOS.

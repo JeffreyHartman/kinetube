@@ -4,8 +4,12 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixListener;
-use kinetube::domain::Mode;
-use kinetube::player::{Ipc, Placement};
+use kinetube::domain::{Mode, Play};
+use kinetube::player::Ipc;
+
+fn play(stream: &str, title: &str, mode: Mode, start: Option<f64>) -> Play {
+    Play { stream: stream.into(), title: title.into(), mode, start }
+}
 
 /// A stand-in for mpv's JSON IPC server. Records each command it receives and
 /// answers get_property from `props` (missing → "property unavailable").
@@ -54,12 +58,11 @@ fn fake_mpv(props: HashMap<&'static str, Value>) -> FakeMpv {
 
 /// After a Listen, IINA keeps video off for later files, so Watch turns it on.
 #[tokio::test]
-async fn playing_now_replaces_the_current_video_and_unpauses() {
+async fn load_replaces_the_current_video_and_unpauses() {
     let mpv = fake_mpv(HashMap::new());
     let ipc = Ipc::new(&mpv.path);
-    ipc.load("https://stream.test/96-1", "Song A", Mode::Watch, Placement::Now)
-        .await
-        .unwrap();
+    ipc.load(&play("https://stream.test/96-1", "Song A", Mode::Watch, None)).await.unwrap();
+    ipc.load(&play("https://stream.test/140", "Song B", Mode::Listen, None)).await.unwrap();
     let got = mpv.received.lock().unwrap().clone();
     assert_eq!(
         got,
@@ -67,25 +70,24 @@ async fn playing_now_replaces_the_current_video_and_unpauses() {
             json!(["loadfile", "https://stream.test/96-1", "replace", -1,
                    {"force-media-title": "Song A", "vid": "auto"}]),
             json!(["set_property", "pause", false]),
+            json!(["loadfile", "https://stream.test/140", "replace", -1,
+                   {"force-media-title": "Song B", "vid": "no"}]),
+            json!(["set_property", "pause", false]),
         ]
     );
 }
 
+/// A half-watched Queue Video resumes; mpv takes the start as a file option.
 #[tokio::test]
-async fn queueing_appends_and_starts_if_the_player_is_idle() {
+async fn load_with_a_start_position_starts_the_video_there() {
     let mpv = fake_mpv(HashMap::new());
     let ipc = Ipc::new(&mpv.path);
-    ipc.load("https://stream.test/140", "Song B", Mode::Listen, Placement::Queue)
-        .await
-        .unwrap();
+    ipc.load(&play("https://stream.test/96-1", "Song A", Mode::Watch, Some(61.5))).await.unwrap();
     let got = mpv.received.lock().unwrap().clone();
     assert_eq!(
-        got,
-        vec![
-            json!(["loadfile", "https://stream.test/140", "append-play", -1,
-                   {"force-media-title": "Song B", "vid": "no"}]),
-            json!(["get_property", "eof-reached"]),
-        ]
+        got[0],
+        json!(["loadfile", "https://stream.test/96-1", "replace", -1,
+               {"force-media-title": "Song A", "vid": "auto", "start": "61.5"}])
     );
 }
 
@@ -96,21 +98,30 @@ async fn status_reads_now_playing() {
         ("time-pos", json!(61.5)),
         ("duration", json!(231.99)),
         ("pause", json!(false)),
-        ("playlist-pos", json!(0)),
-        ("playlist-count", json!(3)),
-        ("playlist", json!([
-            {"filename": "u1", "title": "Song A", "current": true, "playing": true},
-            {"filename": "u2", "title": "Song B"},
-            {"filename": "u3"}
-        ])),
+        ("path", json!("https://stream.test/96-1")),
+        ("eof-reached", json!(false)),
     ]));
     let s = Ipc::new(&mpv.path).status().await.unwrap();
     assert_eq!(s.title.as_deref(), Some("Song A"));
     assert_eq!(s.position, Some(61.5));
     assert_eq!(s.duration, Some(231.99));
     assert!(!s.paused);
-    assert_eq!(s.queue_pos, Some(0));
-    assert_eq!(s.queue, vec!["Song A".to_string(), "Song B".into(), "u3".into()]);
+    assert_eq!(s.stream.as_deref(), Some("https://stream.test/96-1"));
+    assert!(!s.ended);
+}
+
+/// With keep-open, a Player stays on the last frame when its Video ends and
+/// sets eof-reached. That is how kinetube learns the Video ended.
+#[tokio::test]
+async fn status_reports_the_end_of_the_video() {
+    let mpv = fake_mpv(HashMap::from([
+        ("path", json!("https://stream.test/96-1")),
+        ("pause", json!(true)),
+        ("eof-reached", json!(true)),
+    ]));
+    let s = Ipc::new(&mpv.path).status().await.unwrap();
+    assert!(s.ended);
+    assert_eq!(s.stream.as_deref(), Some("https://stream.test/96-1"));
 }
 
 #[tokio::test]
@@ -120,7 +131,8 @@ async fn status_while_loading_has_no_position() {
     assert_eq!(s.title, None);
     assert_eq!(s.position, None);
     assert!(s.paused);
-    assert!(s.queue.is_empty());
+    assert_eq!(s.stream, None);
+    assert!(!s.ended);
 }
 
 #[tokio::test]
@@ -128,16 +140,20 @@ async fn transport_commands() {
     let mpv = fake_mpv(HashMap::new());
     let ipc = Ipc::new(&mpv.path);
     ipc.toggle_pause().await.unwrap();
-    ipc.next().await.unwrap();
     ipc.seek(-10.0).await.unwrap();
+    let got = mpv.received.lock().unwrap().clone();
+    assert_eq!(got, vec![json!(["cycle", "pause"]), json!(["seek", -10.0, "relative"])]);
+}
+
+/// Stopping acts like the Video ended: paused on its last frame, window open.
+#[tokio::test]
+async fn stop_pauses_at_the_end_of_the_video() {
+    let mpv = fake_mpv(HashMap::new());
+    Ipc::new(&mpv.path).stop().await.unwrap();
     let got = mpv.received.lock().unwrap().clone();
     assert_eq!(
         got,
-        vec![
-            json!(["cycle", "pause"]),
-            json!(["playlist-next", "force"]),
-            json!(["seek", -10.0, "relative"]),
-        ]
+        vec![json!(["set_property", "pause", true]), json!(["seek", 100, "absolute-percent"])]
     );
 }
 
@@ -149,57 +165,36 @@ async fn a_closed_player_is_an_error_not_a_hang() {
 }
 
 #[tokio::test]
-async fn queue_rows_can_be_jumped_to_and_removed() {
-    let mpv = fake_mpv(HashMap::new());
-    let ipc = Ipc::new(&mpv.path);
-    ipc.play_index(2).await.unwrap();
-    ipc.remove_index(1).await.unwrap();
-    let got = mpv.received.lock().unwrap().clone();
-    assert_eq!(
-        got,
-        vec![
-            json!(["playlist-play-index", 2]),
-            json!(["set_property", "pause", false]),
-            json!(["playlist-remove", 1]),
-        ]
-    );
-}
-
-#[tokio::test]
-async fn a_player_is_ready_once_its_first_video_is_in_the_queue() {
+async fn a_player_is_ready_once_its_first_video_is_loaded() {
     // IINA opens the socket before loading its first file, and that load
-    // replaces the playlist: anything queued earlier is lost.
-    let mpv = fake_mpv(HashMap::from([("playlist", json!([{"filename": "u1"}]))]));
+    // replaces whatever was loaded before it.
+    let mpv = fake_mpv(HashMap::from([("path", json!("https://stream.test/96-1"))]));
     kinetube::player::wait_ready(&Ipc::new(&mpv.path), std::time::Duration::from_secs(2))
         .await
         .unwrap();
 }
 
 #[tokio::test]
-async fn a_player_with_an_empty_queue_is_not_ready() {
-    let mpv = fake_mpv(HashMap::from([("playlist", json!([]))]));
+async fn a_player_with_nothing_loaded_is_not_ready() {
+    let mpv = fake_mpv(HashMap::new());
     let r = kinetube::player::wait_ready(&Ipc::new(&mpv.path), std::time::Duration::from_millis(500)).await;
     assert!(r.is_err());
 }
 
-/// With keep-open, a Player whose Queue ended pauses on the last frame and is
-/// not idle, so append-play alone would leave the queued Video waiting.
+/// kinetube holds the Queue, so a Player is never sent playlist commands.
 #[tokio::test]
-async fn queueing_after_the_queue_ended_plays_the_new_video() {
+async fn no_playlist_commands_are_ever_sent() {
     let mpv = fake_mpv(HashMap::from([("eof-reached", json!(true))]));
     let ipc = Ipc::new(&mpv.path);
-    ipc.load("https://stream.test/140", "Song B", Mode::Listen, Placement::Queue)
-        .await
-        .unwrap();
+    ipc.load(&play("https://stream.test/96-1", "Song A", Mode::Watch, None)).await.unwrap();
+    ipc.toggle_pause().await.unwrap();
+    ipc.seek(10.0).await.unwrap();
+    ipc.stop().await.unwrap();
+    ipc.status().await.unwrap();
     let got = mpv.received.lock().unwrap().clone();
-    assert_eq!(
-        got,
-        vec![
-            json!(["loadfile", "https://stream.test/140", "append-play", -1,
-                   {"force-media-title": "Song B", "vid": "no"}]),
-            json!(["get_property", "eof-reached"]),
-            json!(["playlist-next", "force"]),
-            json!(["set_property", "pause", false]),
-        ]
-    );
+    for cmd in &got {
+        let name = cmd[0].as_str().unwrap();
+        assert!(!name.starts_with("playlist"), "{cmd}");
+        assert!(!cmd.to_string().contains("append"), "{cmd}");
+    }
 }

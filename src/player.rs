@@ -2,7 +2,7 @@
 //! socket (`--input-ipc-server`). IINA embeds mpv and opens the same socket
 //! when given `--mpv-input-ipc-server=PATH`; see docs/adr/0001.
 
-use crate::domain::Mode;
+use crate::domain::{Mode, Play};
 use anyhow::{Context, Result, anyhow, bail};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
@@ -14,15 +14,6 @@ use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 
 const IO_TIMEOUT: Duration = Duration::from_secs(3);
 
-/// Where a loaded Video goes in the Player's Queue.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Placement {
-    /// Replace what is playing.
-    Now,
-    /// Add to the end of the Queue; starts playing if the Player is idle.
-    Queue,
-}
-
 /// Now Playing, as read from a Player.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Status {
@@ -30,9 +21,18 @@ pub struct Status {
     pub position: Option<f64>,
     pub duration: Option<f64>,
     pub paused: bool,
-    pub queue_pos: Option<usize>,
-    /// Titles of every Queue entry, in order.
-    pub queue: Vec<String>,
+    /// The Stream the Player has loaded.
+    pub stream: Option<String>,
+    /// The Video reached its end. The Player waits on its last frame.
+    pub ended: bool,
+    /// The Player is open but plays nothing: the TV's kinetube app exited
+    /// (Home or Back on the remote). `stream` is the one it stopped on. The
+    /// next play starts the app again.
+    ///
+    /// Only a TV Player sets this. A window Player has no such state: when
+    /// its window closes, its socket closes too, and `status` fails, which
+    /// the app treats as a closed Player.
+    pub stopped: bool,
 }
 
 /// Controls one Player through its IPC socket. Cheap to clone; each call opens
@@ -111,53 +111,39 @@ impl Ipc {
         Ok(())
     }
 
-    pub async fn load(&self, stream: &str, title: &str, mode: Mode, at: Placement) -> Result<()> {
+    /// Play `play` now, replacing the Video the Player is on. A Player
+    /// plays one Video at a time; kinetube holds the Queue (ADR 0005).
+    pub async fn load(&self, play: &Play) -> Result<()> {
+        let Play { stream, title, mode, start } = play;
         let mut opts = json!({"force-media-title": title});
+        if let Some(s) = start {
+            opts["start"] = json!(s.to_string());
+        }
         // IINA keeps vid=no from a Listen for every later file, so Watch must
         // turn video back on.
         opts["vid"] = json!(match mode {
             Mode::Listen => "no",
             Mode::Watch => "auto",
         });
-        let flag = match at {
-            Placement::Now => "replace",
-            Placement::Queue => "append-play",
-        };
-        let mut c = Conn::open(&self.path).await?;
-        c.call(json!(["loadfile", stream, flag, -1, opts])).await?;
-        // A Player whose Queue ended waits on the last frame (keep-open), so
-        // append-play does not start the new Video. Move on to it.
-        let ended = at == Placement::Queue
-            && c.property("eof-reached").await?.and_then(|v| v.as_bool()) == Some(true);
-        if ended {
-            c.call(json!(["playlist-next", "force"])).await?;
-        }
         // IINA keeps the paused state across loads; playing now means playing.
-        if at == Placement::Now || ended {
-            c.call(json!(["set_property", "pause", false])).await?;
-        }
-        Ok(())
+        self.send(vec![
+            json!(["loadfile", stream, "replace", -1, opts]),
+            json!(["set_property", "pause", false]),
+        ])
+        .await
     }
 
     pub async fn toggle_pause(&self) -> Result<()> {
         self.send(vec![json!(["cycle", "pause"])]).await
     }
 
-    pub async fn next(&self) -> Result<()> {
-        self.send(vec![json!(["playlist-next", "force"])]).await
-    }
-
-    /// Jump to Queue entry `index` (0-based) and play it.
-    pub async fn play_index(&self, index: usize) -> Result<()> {
+    /// Stop as if the Video ended: paused on its last frame, window open.
+    pub async fn stop(&self) -> Result<()> {
         self.send(vec![
-            json!(["playlist-play-index", index]),
-            json!(["set_property", "pause", false]),
+            json!(["set_property", "pause", true]),
+            json!(["seek", 100, "absolute-percent"]),
         ])
         .await
-    }
-
-    pub async fn remove_index(&self, index: usize) -> Result<()> {
-        self.send(vec![json!(["playlist-remove", index])]).await
     }
 
     pub async fn seek(&self, seconds: f64) -> Result<()> {
@@ -170,27 +156,10 @@ impl Ipc {
         let position = c.property("time-pos").await?.and_then(|v| v.as_f64());
         let duration = c.property("duration").await?.and_then(|v| v.as_f64());
         let paused = c.property("pause").await?.and_then(|v| v.as_bool()).unwrap_or(false);
-        let queue_pos = c
-            .property("playlist-pos")
-            .await?
-            .and_then(|v| v.as_i64())
-            .filter(|p| *p >= 0)
-            .map(|p| p as usize);
-        let queue = c
-            .property("playlist")
-            .await?
-            .and_then(|v| v.as_array().cloned())
-            .unwrap_or_default()
-            .iter()
-            .map(|e| {
-                e.get("title")
-                    .or_else(|| e.get("filename"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("?")
-                    .to_string()
-            })
-            .collect();
-        Ok(Status { title, position, duration, paused, queue_pos, queue })
+        let stream = c.property("path").await?.and_then(|v| v.as_str().map(String::from));
+        let ended = c.property("eof-reached").await?.and_then(|v| v.as_bool()).unwrap_or(false);
+        // A window is never `stopped`: closing it closes this socket.
+        Ok(Status { title, position, duration, paused, stream, ended, stopped: false })
     }
 }
 
@@ -217,15 +186,10 @@ impl Backend {
     }
 }
 
-/// Start a new Player playing `stream`, with its IPC socket at `socket`.
+/// Start a new Player playing `play`, with its IPC socket at `socket`.
 /// Returns once the socket accepts connections.
-pub async fn launch(
-    backend: &Backend,
-    socket: &Path,
-    stream: &str,
-    title: &str,
-    mode: Mode,
-) -> Result<Ipc> {
+pub async fn launch(backend: &Backend, socket: &Path, play: &Play) -> Result<Ipc> {
+    let Play { stream, title, mode, start } = play;
     let _ = std::fs::remove_file(socket);
     let sock = socket.display().to_string();
     let mut cmd = match backend {
@@ -240,9 +204,12 @@ pub async fn launch(
                 .arg("--mpv-cache=yes")
                 .arg("--mpv-demuxer-max-bytes=150MiB")
                 .arg(format!("--mpv-force-media-title={title}"));
-            if mode == Mode::Listen {
+            if *mode == Mode::Listen {
                 // A live stream has no audio-only Stream; music mode would show its video.
                 c.arg("--music-mode").arg("--mpv-vid=no");
+            }
+            if let Some(s) = start {
+                c.arg(format!("--mpv-start={s}"));
             }
             c.arg(stream);
             c
@@ -253,12 +220,18 @@ pub async fn launch(
                 .arg("--hwdec=auto-safe")
                 .arg("--ytdl=no")
                 .arg("--idle=yes")
+                // Wait on the last frame when a Video ends, as IINA does, so
+                // the end shows up in eof-reached.
+                .arg("--keep-open=yes")
                 .arg("--force-window=yes")
                 .arg("--cache=yes")
                 .arg("--demuxer-max-bytes=150MiB")
                 .arg(format!("--force-media-title={title}"));
-            if mode == Mode::Listen {
+            if *mode == Mode::Listen {
                 c.arg("--vid=no");
+            }
+            if let Some(s) = start {
+                c.arg(format!("--start={s}"));
             }
             c.arg(stream);
             c
@@ -276,14 +249,14 @@ pub async fn launch(
     Ok(ipc)
 }
 
-/// Wait until the Player answers on its socket AND has its first Video in
-/// the Queue. IINA opens the socket before loading that Video, and the load
-/// replaces the playlist, so anything queued earlier would be lost.
+/// Wait until the Player answers on its socket AND has its first Video
+/// loaded. IINA opens the socket before loading that Video, and that load
+/// would replace anything loaded earlier.
 pub async fn wait_ready(ipc: &Ipc, timeout: Duration) -> Result<()> {
     let deadline = tokio::time::Instant::now() + timeout;
     loop {
         if let Ok(s) = ipc.status().await {
-            if !s.queue.is_empty() {
+            if s.stream.is_some() {
                 return Ok(());
             }
         }

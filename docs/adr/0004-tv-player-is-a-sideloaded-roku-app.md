@@ -18,6 +18,16 @@ A TV Player is a small Roku app that kinetube sideloads in developer mode and co
 
 The TV plays one Video at a time. The Queue stays in kinetube (ADR 0005).
 
+### What the app knows about a TV Player
+
+The spec for #4 planned a Roku kind of Player backend that only the runtime and the Player module would know about. The app (`app.rs`) knows a little more than that, on purpose, because some behavior depends on whether a Player is a TV:
+
+- `t` starts a TV Player, or opens the TV list when one runs. The app picks the Saved TV, starts a scan when there is none, and switches TVs.
+- A TV plays only Watch. `l` with a TV Player active writes a Log line instead of playing, and a Listen Queue entry plays in Watch with a Log line.
+- A TV Player can be open but stopped (its app exited), which a window cannot be.
+
+So the app marks each Player slot as a TV Player or not, and has `Effect::StartTvPlayer` next to `Effect::StartPlayer`. That is all it knows. Every other command (`Load`, pause, seek, stop, Now Playing polls) is the same `Effect` for both kinds, and only the runtime (`main.rs`, its `Connection` enum) and `tv.rs` know how to speak ECP. A Roku backend hidden from the app would have had to push all of the TV rules above into the runtime, where they cannot be tested through `App::update`.
+
 ## Considered options
 
 - **Drive the Roku YouTube app over the Lounge API**, the way a phone does. This fixes queueing but keeps the ads. Rejected.

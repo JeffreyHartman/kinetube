@@ -1,0 +1,57 @@
+<?xml version="1.0" encoding="utf-8" ?>
+<component name="PlayerScene" extends="Scene">
+  <interface>
+    <!-- One command from kinetube: { cmd, url, start, by }, all strings. -->
+    <field id="command" type="assocarray" onChange="onCommand" />
+  </interface>
+  <script type="text/brightscript"><![CDATA[
+sub init()
+    m.top.backgroundColor = "0x000000FF"
+    m.top.backgroundUri = ""
+    m.video = m.top.findNode("video")
+    m.video.observeField("state", "onState")
+    m.video.setFocus(true)
+end sub
+
+sub onCommand()
+    c = m.top.command
+    if c = invalid or c.cmd = invalid then return
+    print "kinetube command: "; c.cmd
+    if c.cmd = "load" and c.url <> invalid then
+        content = CreateObject("roSGNode", "ContentNode")
+        content.url = c.url
+        if Instr(1, c.url, "hls_playlist") > 0 or Instr(1, c.url, ".m3u8") > 0 then
+            content.streamFormat = "hls"
+        else
+            content.streamFormat = "mp4"
+        end if
+        if c.start <> invalid and Val(c.start) > 0 then content.PlayStart = Val(c.start)
+        m.video.content = content
+        m.video.control = "play"
+    else if c.cmd = "pause" then
+        m.video.control = "pause"
+    else if c.cmd = "resume" then
+        m.video.control = "resume"
+    else if c.cmd = "seek" and c.by <> invalid then
+        target = m.video.position + Val(c.by)
+        if target < 0 then target = 0
+        m.video.seek = target
+    else if c.cmd = "stop" then
+        m.video.control = "stop"
+    end if
+end sub
+
+sub onState()
+    print "kinetube video state: "; m.video.state; " "; m.video.errorMsg
+end sub
+
+' The remote's play/pause, forward and back buttons go to the Video node.
+' Back is not handled here, so it exits the app.
+function onKeyEvent(key as String, press as Boolean) as Boolean
+    return false
+end function
+]]></script>
+  <children>
+    <Video id="video" width="1920" height="1080" enableUI="true" />
+  </children>
+</component>

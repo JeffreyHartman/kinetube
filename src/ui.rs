@@ -3,7 +3,7 @@
 //! Every Layout has the tabs line on top and the Now Playing bar below.
 
 use crate::app::{App, DetailsState, InputMode, ListState, LogKind, LogLine, Tab, TICK_MS};
-use crate::domain::{Feed, Video};
+use crate::domain::{Feed, Mode, Quality, Video};
 use crate::look::{Layout, Theme};
 use crate::thumbs::Thumbnail;
 use ratatui::Frame;
@@ -229,9 +229,87 @@ pub fn draw(f: &mut Frame, app: &App, view: &mut View) {
 
     let ticker = (layout == Layout::Ticker).then(|| log.last()).flatten();
     draw_bar(f, bar, app, view.frame, th, ticker);
+    if app.input_mode() == InputMode::Quality {
+        draw_quality(f, app, th);
+    }
+    if app.input_mode() == InputMode::Tvs {
+        draw_tvs(f, app, th);
+    }
     if app.help_open() {
         draw_help(f, th);
     }
+}
+
+/// The Quality picker: the four heights, the current one marked, and a note
+/// on heights the playing Video cannot reach.
+fn draw_quality(f: &mut Frame, app: &App, th: &Palette) {
+    let tops_out = app.playing_tops_out();
+    let lines: Vec<Line> = Quality::ALL
+        .iter()
+        .enumerate()
+        .map(|(i, q)| {
+            let mut spans = vec![Span::raw(format!("{:>5}", q.name()))];
+            if let Some(top) = tops_out.filter(|t| *t < q.height()) {
+                spans.push(Span::styled(format!("  this Video tops out at {top}p"), th.dim()));
+            }
+            picker_row(th, i == app.quality_cursor(), *q == app.quality(), spans)
+        })
+        .collect();
+    draw_picker(f, th, 44, " Quality · Enter pick · Esc close ", lines);
+}
+
+/// The TV list: the Rokus a scan found, the TV that plays now marked, and
+/// Rokus without the kinetube app greyed out.
+fn draw_tvs(f: &mut Frame, app: &App, th: &Palette) {
+    let title = " TV list · Enter pick · Esc close ";
+    let Some(found) = app.tv_list() else {
+        let lines = vec![Line::from(Span::styled("  Looking for Rokus…", th.dim()))];
+        return draw_picker(f, th, 52, title, lines);
+    };
+    if found.is_empty() {
+        let lines = vec![Line::from(Span::styled("  No Roku answered", th.dim()))];
+        return draw_picker(f, th, 52, title, lines);
+    }
+    let now = app.saved_tv().map(|tv| &tv.serial);
+    let lines: Vec<Line> = found
+        .iter()
+        .enumerate()
+        .map(|(i, t)| {
+            let name = if t.has_app {
+                Span::raw(t.name.clone())
+            } else {
+                Span::styled(format!("{}  developer mode off", t.name), th.dim())
+            };
+            picker_row(th, i == app.tv_cursor(), Some(&t.tv.serial) == now, vec![name])
+        })
+        .collect();
+    draw_picker(f, th, 52, title, lines);
+}
+
+/// One row of a picker: the cursor if `here`, a dot if it is the `current`
+/// choice, then `spans`.
+fn picker_row<'a>(th: &Palette, here: bool, current: bool, spans: Vec<Span<'a>>) -> Line<'a> {
+    let cursor = if here { th.cursor.to_string() } else { " ".repeat(th.cursor.chars().count()) };
+    let mark = if current { "●" } else { " " };
+    let line = Line::from([vec![Span::raw(format!("{cursor}{mark} "))], spans].concat());
+    if here { line.style(Style::new().bg(th.select_bg).bold()) } else { line }
+}
+
+/// A small box of `lines` in the middle of the screen, over everything.
+fn draw_picker(f: &mut Frame, th: &Palette, width: u16, title: &str, lines: Vec<Line>) {
+    let w = width.min(f.area().width.saturating_sub(4));
+    let h = (lines.len() as u16 + 2).min(f.area().height.saturating_sub(2));
+    let area = Rect {
+        x: (f.area().width.saturating_sub(w)) / 2,
+        y: (f.area().height.saturating_sub(h)) / 2,
+        width: w,
+        height: h,
+    };
+    f.render_widget(Clear, area);
+    f.render_widget(
+        Paragraph::new(lines).style(th.base()).block(th.block(title).add_modifier(Modifier::BOLD)),
+        area,
+    );
 }
 
 fn draw_left(f: &mut Frame, area: Rect, app: &App, view: &View, th: &Palette, wide: bool) {
@@ -292,7 +370,7 @@ fn draw_list(f: &mut Frame, area: Rect, app: &App, frame: u64, th: &Palette, wid
     let inner = block.inner(area);
     f.render_widget(block, area);
 
-    let typing = app.input_mode() != InputMode::Normal;
+    let typing = matches!(app.input_mode(), InputMode::Filter | InputMode::Search);
     let [rows_area, input_area] =
         Split::vertical([Constraint::Min(1), Constraint::Length(if typing { 1 } else { 0 })]).areas(inner);
 
@@ -480,38 +558,53 @@ fn log_line(l: &LogLine, th: &Palette) -> Line<'static> {
 }
 
 fn draw_queue(f: &mut Frame, area: Rect, app: &App, th: &Palette) {
-    let (pos, count) = app.player_count();
-    let title = if count == 0 { " Queue ".to_string() } else { format!(" Queue · player {pos}/{count} ") };
-    let block = th.block(&title);
+    let block = th.block(" Queue ");
     let inner = block.inner(area);
     f.render_widget(block, area);
     let queue = app.queue();
-    let waiting = app.waiting_for_queue();
-    if queue.is_empty() && waiting.is_empty() {
+    if queue.is_empty() {
         f.render_widget(
-            Paragraph::new("Nothing queued. Press a on a Video to add it, A to add it as audio only.")
+            Paragraph::new("Nothing queued. Press a on a Video to add it, A to add it in Listen.")
                 .style(th.dim())
                 .wrap(Wrap { trim: true }),
             inner,
         );
         return;
     }
-    let current = app.now_playing().and_then(|s| s.queue_pos);
+    let playing = app.queue_playing_row();
+    let finding = app.queue_finding_stream();
     let rows: Vec<Row> = queue
         .iter()
         .enumerate()
-        .map(|(i, t)| {
-            let mark = if Some(i) == current { "♪ " } else { "  " };
-            let style = if Some(i) == current { Style::new().fg(th.accent) } else { Style::new() };
-            Row::new(vec![Cell::from(format!("{mark}{}. {t}", i + 1))]).style(style)
+        .map(|(i, e)| {
+            // Marks go before the title, which the pane may cut off.
+            let listen = if e.mode == Mode::Listen { "Listen · " } else { "" };
+            let title = &e.video.title;
+            if Some(i) == finding {
+                Row::new(vec![Cell::from(format!("…  {}. finding stream · {listen}{title}", i + 1))])
+                    .style(Style::new().fg(th.warn))
+            } else if Some(i) == playing {
+                Row::new(vec![Cell::from(format!("♪  {}. {listen}{title}", i + 1))])
+                    .style(Style::new().fg(th.accent))
+            } else {
+                Row::new(vec![Cell::from(format!("   {}. {listen}{title}", i + 1))])
+            }
         })
-        .chain(waiting.iter().map(|t| Row::new(vec![Cell::from(format!("  …  {t}  (finding stream)"))]).style(th.dim())))
         .collect();
+    let asking = app.input_mode() == InputMode::ClearQueue;
+    let [rows_area, ask_area] =
+        Split::vertical([Constraint::Min(1), Constraint::Length(if asking { 1 } else { 0 })]).areas(inner);
     let table = Table::new(rows, [Constraint::Fill(1)])
         .row_highlight_style(Style::new().bg(th.select_bg).bold())
         .highlight_symbol(th.cursor);
     let mut state = TableState::default().with_selected(Some(app.cursor()));
-    f.render_stateful_widget(table, inner, &mut state);
+    f.render_stateful_widget(table, rows_area, &mut state);
+    if asking {
+        f.render_widget(
+            Line::from(Span::styled("Clear the Queue? (y/n)", Style::new().fg(th.warn).bold())),
+            ask_area,
+        );
+    }
 }
 
 fn draw_queue_keys(f: &mut Frame, area: Rect, th: &Palette) {
@@ -521,10 +614,11 @@ fn draw_queue_keys(f: &mut Frame, area: Rect, th: &Palette) {
     let text = vec![
         Line::from(Span::styled(th.title("Queue keys"), Style::new().fg(th.accent).bold())),
         Line::from(""),
-        Line::from("Enter  jump to this entry"),
-        Line::from("d      remove it"),
+        Line::from("Enter  start the Queue here"),
+        Line::from("d      remove this Video"),
+        Line::from("C      clear the Queue"),
         Line::from("Space  pause / resume"),
-        Line::from("n      next entry"),
+        Line::from("n      next in the Queue"),
         Line::from("← →    seek 10s"),
         Line::from("p      switch Active Player"),
     ];
@@ -533,7 +627,12 @@ fn draw_queue_keys(f: &mut Frame, area: Rect, th: &Palette) {
 
 fn draw_bar(f: &mut Frame, area: Rect, app: &App, frame: u64, th: &Palette, ticker: Option<&LogLine>) {
     let rows: Vec<Rect> = Split::vertical(vec![Constraint::Length(1); area.height as usize]).split(area).to_vec();
+    let on_tv = if app.active_is_tv() { "  · on the TV" } else { "" };
     let np = match app.now_playing() {
+        Some(s) if s.stopped => Line::from(vec![
+            Span::styled(" ■ ", Style::new().fg(th.accent).bold()),
+            Span::styled("The kinetube app on the TV is closed. The next play opens it.", th.dim()),
+        ]),
         Some(s) => {
             let icon = if s.paused { "⏸" } else { "▶" };
             let pos = s.position.map(|p| fmt_duration(p as u64)).unwrap_or_else(|| "--:--".into());
@@ -544,11 +643,11 @@ fn draw_bar(f: &mut Frame, area: Rect, app: &App, frame: u64, th: &Palette, tick
                 Span::styled(s.title.clone().unwrap_or_else(|| "loading…".into()), Style::new().bold()),
                 Span::styled(format!("  {pos} / {dur}"), th.dim()),
             ];
-            if let (Some(p), n) = (s.queue_pos, s.queue.len()) {
-                if n > 1 {
-                    spans.push(Span::styled(format!("  · {}/{} in queue", p + 1, n), th.dim()));
-                }
+            let left = app.queue().len();
+            if left > 0 {
+                spans.push(Span::styled(format!("  · {left} in the Queue"), th.dim()));
             }
+            spans.push(Span::styled(on_tv, th.dim()));
             if pn > 1 {
                 spans.push(Span::styled(format!("  · player {pi}/{pn}"), th.dim()));
             }
@@ -556,7 +655,8 @@ fn draw_bar(f: &mut Frame, area: Rect, app: &App, frame: u64, th: &Palette, tick
         }
         None if app.active_player().is_some() => {
             let s = SPINNER[(frame / 5) as usize % SPINNER.len()];
-            Line::from(Span::styled(format!(" {s} starting player…"), th.dim()))
+            let what = if app.active_is_tv() { "starting the TV" } else { "starting player" };
+            Line::from(Span::styled(format!(" {s} {what}…"), th.dim()))
         }
         None => Line::from(Span::styled(" Nothing playing", th.dim())),
     };
@@ -577,7 +677,8 @@ fn draw_bar(f: &mut Frame, area: Rect, app: &App, frame: u64, th: &Palette, tick
             Line::from(Span::styled(format!(" {s} finding stream…"), Style::new().fg(th.warn)))
         }
         None => Line::from(Span::styled(
-            " Enter play · l listen · a queue · P new player · c channel · / filter · s search · Space pause · n next",
+            // Space pause is left to the help screen, so c channel fits.
+            " Enter play · l listen · a queue · t TV · P new player · c channel · / filter · s search · n next",
             th.dim(),
         )),
     };
@@ -591,12 +692,14 @@ fn draw_help(f: &mut Frame, th: &Palette) {
         ("Filter this list", "/ then type · Enter keep · Esc clear"),
         ("Search YouTube", "s (on a Channel tab: search that Channel)"),
         ("Play", "Enter · l listen (audio only)"),
-        ("Queue", "a add · A add as audio only · 5 Queue tab"),
+        ("Queue", "a add · A add in Listen · 5 Queue tab (Enter start here · d remove · C clear)"),
         ("New player", "P play in another window · p switch Active Player"),
+        ("TV", "t play on the TV (Watch only) · t again: the TV list"),
         ("Player", "Space pause · n next · ← → seek 10s"),
         ("Channel", "c open the selected Video's Channel"),
         ("Links", "o open in browser · y copy link"),
         ("Look", "T next Theme · L next Layout (remembered)"),
+        ("Quality", "Q pick the picture height (remembered)"),
         ("Other", "r reload · ? help · q quit (Players keep playing)"),
     ];
     let w = 72.min(f.area().width.saturating_sub(4));

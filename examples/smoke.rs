@@ -3,18 +3,22 @@
 //!
 //!     cargo run --example smoke
 //!
-//! Loads Home, resolves two Videos (the second as a Prefetch, under nice), starts a Player in Listen mode, queues the
-//! second Video, prints Now Playing, then closes the Player.
+//! Loads Home, resolves two Videos (the second as a Prefetch, under nice),
+//! starts a Player in Listen, loads the second Video in its place (kinetube
+//! holds the Queue, the Player plays one Video), prints Now Playing, stops
+//! the Player and checks that it reports the end of the Video, then closes it.
+//! Between those, it restarts the second Video in Watch at 360p from where it
+//! is, as picking a Quality does.
 
 use std::time::{Duration, Instant};
-use kinetube::domain::{Feed, Mode};
-use kinetube::player::{self, Backend, Placement};
+use kinetube::domain::{Feed, Mode, Play, Quality};
+use kinetube::player::{self, Backend};
 use kinetube::ytdlp::YtDlp;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let y = YtDlp::from_env();
-    println!("yt-dlp: {} · cookies from {} · max {}p", y.bin.display(), y.browser, y.max_height);
+    println!("yt-dlp: {} · cookies from {}", y.bin.display(), y.browser);
 
     let t = Instant::now();
     let home = y.feed(&Feed::Home).await?;
@@ -27,27 +31,51 @@ async fn main() -> anyhow::Result<()> {
     let t = Instant::now();
     let (a, b) = tokio::join!(y.resolve(&home[0].id), y.prefetch(&home[1].id));
     let (a, b) = (a?, b?);
-    println!("Resolved 2 in {:.1?}; watch stream: {}, listen stream: {}",
-        t.elapsed(), a.watch.is_some(), a.listen.is_some());
+    let heights: Vec<u32> = a.watch.iter().map(|w| w.height).collect();
+    println!("Resolved 2 in {:.1?}; watch heights: {heights:?}, listen stream: {}",
+        t.elapsed(), a.listen.is_some());
+    anyhow::ensure!(!b.watch.is_empty(), "the second Video has no Watch Stream");
     println!("  {} chars of description, uploaded {:?}", a.details.description.len(), a.details.upload_date);
 
     let backend = Backend::detect();
     println!("Player backend: {backend:?}");
     let sock = std::path::PathBuf::from("/tmp/kine-smoke.sock");
     let t = Instant::now();
-    let ipc = player::launch(&backend, &sock, a.listen.as_deref().unwrap(), &home[0].title, Mode::Listen).await?;
+    let ipc = player::launch(&backend, &sock, &play(a.listen.as_deref().unwrap(), &home[0].title, Mode::Listen, None)).await?;
     println!("Player up in {:.1?}", t.elapsed());
-    ipc.load(b.listen.as_deref().unwrap(), &home[1].title, Mode::Listen, Placement::Queue).await?;
+    let s = ipc.status().await?;
+    anyhow::ensure!(s.stream.as_deref() == a.listen.as_deref(), "the first Video is not loaded");
+    // A resumed Queue Video starts mid-Video: a third of the way in.
+    let start = home[1].duration.map_or(10.0, |d| (d / 3) as f64);
+    ipc.load(&play(b.listen.as_deref().unwrap(), &home[1].title, Mode::Listen, Some(start))).await?;
     tokio::time::sleep(Duration::from_secs(4)).await;
     let s = ipc.status().await?;
-    println!("Now Playing: {:?} at {:?}/{:?} paused={} queue={:?} pos={:?}",
-        s.title, s.position, s.duration, s.paused, s.queue, s.queue_pos);
-    ipc.next().await?;
-    tokio::time::sleep(Duration::from_secs(3)).await;
-    println!("After next: {:?}", ipc.status().await?.title);
+    println!("Now Playing: {:?} at {:?}/{:?} paused={} ended={}",
+        s.title, s.position, s.duration, s.paused, s.ended);
+    anyhow::ensure!(s.stream.as_deref() == b.listen.as_deref(), "Load did not replace the Video");
+    anyhow::ensure!(!s.ended, "the new Video reports an end already");
+    anyhow::ensure!(s.position.is_some_and(|p| p >= start), "Load did not start at {start} s");
+    // Picking a Quality restarts the Video at the same position.
+    let low = b.stream(Mode::Watch, Quality::P360).unwrap();
+    let here = s.position.unwrap();
+    ipc.load(&play(low, &home[1].title, Mode::Watch, Some(here))).await?;
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    let s = ipc.status().await?;
+    println!("At 360p: {:?} at {:?}", s.title, s.position);
+    anyhow::ensure!(s.stream.as_deref() == Some(low), "the 360p Stream is not loaded");
+    anyhow::ensure!(s.position.is_some_and(|p| p >= here), "the 360p Stream did not start at {here} s");
+    ipc.stop().await?;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let s = ipc.status().await?;
+    println!("After stop: {:?} paused={} ended={}", s.title, s.paused, s.ended);
+    anyhow::ensure!(s.ended, "the Player did not report the end of the Video");
     let _ = std::process::Command::new("sh")
         .arg("-c")
         .arg("echo '{\"command\":[\"quit\"]}' | nc -U -w 1 /tmp/kine-smoke.sock")
         .output();
     Ok(())
+}
+
+fn play(stream: &str, title: &str, mode: Mode, start: Option<f64>) -> Play {
+    Play { stream: stream.into(), title: title.into(), mode, start }
 }

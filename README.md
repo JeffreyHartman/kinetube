@@ -29,10 +29,12 @@ Press `?` inside the app for the full list.
 | `Enter` / `l` | Play / listen (audio only) |
 | `a` / `A` | Add to the Queue / add as audio only |
 | `P` / `p` | Play in a new player window / switch between players |
+| `t` | Play on the Roku TV (Watch only; needs the kinetube app from `roku/` sideloaded) |
 | `Space` `n` `←` `→` | Pause, next, seek 10 s |
 | `c` | Open the selected video's channel |
 | `o` / `y` | Open in browser / copy link |
 | `T` / `L` | Next Theme (Classic, Phosphor, Amber, Cyberpunk) / next Layout (Classic, Log strip, Log column, Top band, Ticker). kinetube remembers both. |
+| `Q` | Pick the Quality: 1080p, 720p, 480p or 360p. kinetube remembers it, and the playing Video restarts where it is. |
 | `q` | Quit. Players keep playing. |
 
 ## Settings
@@ -40,7 +42,6 @@ Press `?` inside the app for the full list.
 | Variable | Default |
 |---|---|
 | `KINE_BROWSER` | `safari` on macOS, `firefox` elsewhere |
-| `KINE_MAX_HEIGHT` | `1080` |
 | `KINE_YTDLP` | `~/.local/bin/yt-dlp` if present, else `yt-dlp` |
 | `KINE_IMAGES` | detected. Set `iterm`, `kitty`, `sixel` or `blocks` if thumbnails don't show. |
 

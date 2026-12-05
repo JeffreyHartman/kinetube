@@ -244,8 +244,8 @@ fn a_new_search_replaces_the_old_results() {
 // ---- Prefetch, play, Queue, Players ----------------------------------------
 
 use kinetube::app::{DetailsState, PlayerId};
-use kinetube::domain::{Details, Mode, Resolved};
-use kinetube::player::{Placement, Status};
+use kinetube::domain::{Details, Mode, Play, Quality, Resolved, WatchStream};
+use kinetube::player::Status;
 
 const P1: PlayerId = PlayerId(1);
 const P2: PlayerId = PlayerId(2);
@@ -253,7 +253,11 @@ const P2: PlayerId = PlayerId(2);
 fn resolved(id: &str) -> Resolved {
     Resolved {
         details: Details { description: format!("about {id}"), ..Default::default() },
-        watch: Some(format!("https://stream.test/{id}/watch")),
+        // 1080p is the Stream `stream(id, Watch)` names; 720p is `watch720`.
+        watch: vec![
+            WatchStream { height: 1080, url: format!("https://stream.test/{id}/watch") },
+            WatchStream { height: 720, url: format!("https://stream.test/{id}/watch720") },
+        ],
         listen: Some(format!("https://stream.test/{id}/listen")),
     }
 }
@@ -284,23 +288,46 @@ fn key(app: &mut App, k: Key) -> Vec<Effect> {
 
 fn start(player: PlayerId, id: &str, title: &str, mode: Mode) -> Effect {
     let kind = if mode == Mode::Watch { "watch" } else { "listen" };
-    Effect::StartPlayer {
-        player,
-        stream: format!("https://stream.test/{id}/{kind}"),
-        title: title.into(),
-        mode,
-    }
+    Effect::StartPlayer { player, play: Play { stream: format!("https://stream.test/{id}/{kind}"), title: title.into(), mode, start: None } }
 }
 
-fn load(player: PlayerId, id: &str, title: &str, mode: Mode, at: Placement) -> Effect {
+fn stream(id: &str, mode: Mode) -> String {
     let kind = if mode == Mode::Watch { "watch" } else { "listen" };
-    Effect::Load {
+    format!("https://stream.test/{id}/{kind}")
+}
+
+fn load(player: PlayerId, id: &str, title: &str, mode: Mode) -> Effect {
+    Effect::Load { player, play: Play { stream: stream(id, mode), title: title.into(), mode, start: None } }
+}
+
+/// A Load that starts `seconds` into the Video.
+fn load_at(player: PlayerId, id: &str, title: &str, mode: Mode, seconds: f64) -> Effect {
+    Effect::Load { player, play: Play { stream: stream(id, mode), title: title.into(), mode, start: Some(seconds) } }
+}
+
+/// The Player reports Now Playing: this Video's Stream at `position`.
+fn at(app: &mut App, player: PlayerId, id: &str, mode: Mode, position: f64) -> Vec<Effect> {
+    app.update(Msg::PlayerStatus {
         player,
-        stream: format!("https://stream.test/{id}/{kind}"),
-        title: title.into(),
-        mode,
-        at,
-    }
+        result: Ok(Status { stream: Some(stream(id, mode)), position: Some(position), ..Default::default() }),
+    })
+}
+
+/// The Player reports that the Video with this Stream reached its end.
+fn ended(app: &mut App, player: PlayerId, id: &str, mode: Mode) -> Vec<Effect> {
+    app.update(Msg::PlayerStatus {
+        player,
+        result: Ok(Status { stream: Some(stream(id, mode)), ended: true, paused: true, ..Default::default() }),
+    })
+}
+
+/// `fx` without the Queue saves, for tests about what plays.
+fn no_saves(fx: Vec<Effect>) -> Vec<Effect> {
+    fx.into_iter().filter(|e| !matches!(e, Effect::SaveQueue(_))).collect()
+}
+
+fn queue_ids(app: &App) -> Vec<String> {
+    app.queue().iter().map(|e| e.video.id.clone()).collect()
 }
 
 /// Home loaded, a1 resolved, Player 1 running a1.
@@ -440,18 +467,7 @@ fn with_a_player_open_enter_replaces_what_it_plays() {
     resolve_ok(&mut app, "b2");
     assert_eq!(
         key(&mut app, Key::Enter),
-        vec![load(P1, "b2", "Rainy jazz cafe", Mode::Watch, Placement::Now)]
-    );
-}
-
-#[test]
-fn a_adds_to_the_active_players_queue() {
-    let mut app = playing_a1();
-    press(&mut app, "j");
-    resolve_ok(&mut app, "b2");
-    assert_eq!(
-        press(&mut app, "a"),
-        vec![load(P1, "b2", "Rainy jazz cafe", Mode::Watch, Placement::Queue)]
+        vec![load(P1, "b2", "Rainy jazz cafe", Mode::Watch)]
     );
 }
 
@@ -459,21 +475,7 @@ fn a_adds_to_the_active_players_queue() {
 fn adding_to_the_queue_with_no_player_starts_one() {
     let mut app = home_loaded();
     resolve_ok(&mut app, "a1");
-    assert_eq!(press(&mut app, "a"), vec![start(P1, "a1", "Lofi beats to study to", Mode::Watch)]);
-}
-
-#[test]
-fn l_listens_and_capital_a_queues_audio_only() {
-    let mut app = home_loaded();
-    resolve_ok(&mut app, "a1");
-    assert_eq!(press(&mut app, "l"), vec![start(P1, "a1", "Lofi beats to study to", Mode::Listen)]);
-    app.update(Msg::PlayerStarted { player: P1, result: Ok(()) });
-    press(&mut app, "j");
-    resolve_ok(&mut app, "b2");
-    assert_eq!(
-        press(&mut app, "A"),
-        vec![load(P1, "b2", "Rainy jazz cafe", Mode::Listen, Placement::Queue)]
-    );
+    assert_eq!(no_saves(press(&mut app, "a")), vec![start(P1, "a1", "Lofi beats to study to", Mode::Watch)]);
 }
 
 #[test]
@@ -500,25 +502,6 @@ fn a_later_play_now_replaces_an_earlier_one_still_waiting() {
 }
 
 #[test]
-fn queued_videos_waiting_on_streams_all_get_added_in_order() {
-    let mut app = playing_a1();
-    press(&mut app, "j");
-    press(&mut app, "a"); // b2
-    press(&mut app, "j");
-    press(&mut app, "a"); // c3
-    let mut fx = resolve_ok(&mut app, "c3");
-    fx.extend(resolve_ok(&mut app, "b2"));
-    assert_eq!(
-        fx,
-        vec![
-            load(P1, "b2", "Rainy jazz cafe", Mode::Watch, Placement::Queue),
-            load(P1, "c3", "Synthwave for coding", Mode::Watch, Placement::Queue),
-        ],
-        "Queue order follows key presses, not lookup speed"
-    );
-}
-
-#[test]
 fn a_failed_lookup_explains_itself_and_plays_nothing() {
     let mut app = home_loaded();
     key(&mut app, Key::Enter);
@@ -533,7 +516,7 @@ fn a_video_without_a_playable_stream_says_so() {
     let mut app = home_loaded();
     app.update(Msg::Resolved {
         id: "a1".into(),
-        result: Ok(Resolved { watch: None, ..resolved("a1") }),
+        result: Ok(Resolved { watch: vec![], ..resolved("a1") }),
     });
     assert_eq!(key(&mut app, Key::Enter), vec![]);
     assert!(app.message().unwrap().contains("no playable"));
@@ -552,7 +535,6 @@ fn streams_older_than_four_hours_are_looked_up_again() {
 fn transport_keys_go_to_the_active_player() {
     let mut app = playing_a1();
     assert_eq!(press(&mut app, " "), vec![Effect::TogglePause(P1)]);
-    assert_eq!(press(&mut app, "n"), vec![Effect::Next(P1)]);
     assert_eq!(key(&mut app, Key::Left), vec![Effect::Seek(P1, -10.0)]);
     assert_eq!(key(&mut app, Key::Right), vec![Effect::Seek(P1, 10.0)]);
 }
@@ -580,7 +562,11 @@ fn a_closed_player_is_forgotten_and_the_next_one_takes_over() {
     resolve_ok(&mut app, "b2");
     press(&mut app, "P");
     app.update(Msg::PlayerStarted { player: P2, result: Ok(()) });
-    app.update(Msg::PlayerStatus { player: P2, result: Err("closed".into()) });
+    assert_eq!(
+        app.update(Msg::PlayerStatus { player: P2, result: Err("closed".into()) }),
+        vec![Effect::ForgetPlayer(P2)],
+        "the runtime lets go of the closed Player's task"
+    );
     assert_eq!(app.active_player(), Some(P1));
     app.update(Msg::PlayerStatus { player: P1, result: Err("closed".into()) });
     assert_eq!(app.active_player(), None);
@@ -598,26 +584,6 @@ fn a_player_that_fails_to_start_explains_itself() {
     app.update(Msg::PlayerStarted { player: P1, result: Err("IINA missing".into()) });
     assert_eq!(app.active_player(), None);
     assert!(app.message().unwrap().contains("IINA missing"));
-}
-
-#[test]
-fn queue_tab_shows_the_active_players_queue_and_controls_it() {
-    let mut app = playing_a1();
-    app.update(Msg::PlayerStatus {
-        player: P1,
-        result: Ok(Status {
-            queue: vec!["Song A".into(), "Song B".into(), "Song C".into()],
-            queue_pos: Some(0),
-            ..Default::default()
-        }),
-    });
-    press(&mut app, "5");
-    assert_eq!(app.tab(), Tab::Queue);
-    assert_eq!(app.queue(), &["Song A".to_string(), "Song B".into(), "Song C".into()]);
-    press(&mut app, "jj");
-    assert_eq!(app.cursor(), 2);
-    assert_eq!(key(&mut app, Key::Enter), vec![Effect::PlayIndex(P1, 2)]);
-    assert_eq!(press(&mut app, "d"), vec![Effect::RemoveIndex(P1, 2)]);
 }
 
 #[test]
@@ -709,25 +675,6 @@ fn question_mark_opens_help_and_any_key_closes_it() {
     assert!(!app.should_quit(), "the closing key does nothing else");
 }
 
-#[test]
-fn queue_entries_not_yet_played_show_their_titles_not_stream_urls() {
-    // mpv only learns an entry's title once it plays; until then the Queue
-    // lists the Stream URL.
-    let mut app = playing_a1();
-    press(&mut app, "j");
-    resolve_ok(&mut app, "b2");
-    press(&mut app, "a");
-    app.update(Msg::PlayerStatus {
-        player: P1,
-        result: Ok(Status {
-            queue: vec!["Lofi beats to study to".into(), "https://stream.test/b2/watch".into()],
-            queue_pos: Some(0),
-            ..Default::default()
-        }),
-    });
-    assert_eq!(app.queue(), vec!["Lofi beats to study to".to_string(), "Rainy jazz cafe".into()]);
-}
-
 // ---- Details from the watch page -------------------------------------------
 
 fn details_fetches(fx: &[Effect]) -> Vec<&Effect> {
@@ -811,13 +758,507 @@ fn a_player_is_not_polled_again_until_its_last_poll_answers() {
     assert_eq!(polls(tick(&mut app, 5)), 1);
 }
 
+// ---- the Queue, held by kinetube (ADR 0005) -----------------------------------
+
+/// Home loaded, every Video resolved, nothing playing.
+fn all_resolved() -> App {
+    let mut app = home_loaded();
+    for id in ["a1", "b2", "c3"] {
+        resolve_ok(&mut app, id);
+    }
+    app
+}
+
+/// a1 played with Enter, then b2 and c3 added to the Queue; the Queue is not
+/// playing.
+fn queue_b2_c3_while_a1_plays() -> App {
+    let mut app = all_resolved();
+    key(&mut app, Key::Enter);
+    app.update(Msg::PlayerStarted { player: P1, result: Ok(()) });
+    press(&mut app, "jaja");
+    app
+}
+
 #[test]
-fn queue_additions_waiting_on_a_stream_are_listed_until_they_reach_the_player() {
+fn a_adds_to_the_queue_and_leaves_the_playing_video_alone() {
     let mut app = playing_a1();
-    press(&mut app, "ja");
-    assert_eq!(app.waiting_for_queue(), vec!["Rainy jazz cafe".to_string()]);
+    press(&mut app, "j");
+    assert_eq!(no_saves(press(&mut app, "a")), vec![], "no lookup until its turn comes");
+    assert_eq!(queue_ids(&app), vec!["b2"]);
+    assert_eq!(app.queue()[0].mode, Mode::Watch);
+}
+
+#[test]
+fn capital_a_adds_to_the_queue_in_listen() {
+    let mut app = playing_a1();
+    press(&mut app, "jA");
+    assert_eq!(queue_ids(&app), vec!["b2"]);
+    assert_eq!(app.queue()[0].mode, Mode::Listen);
+}
+
+#[test]
+fn a_starts_the_queue_when_nothing_plays() {
+    let mut app = all_resolved();
+    assert_eq!(no_saves(press(&mut app, "a")), vec![start(P1, "a1", "Lofi beats to study to", Mode::Watch)]);
+    assert_eq!(queue_ids(&app), vec!["a1"]);
+    assert_eq!(app.queue_playing_row(), Some(0));
+    press(&mut app, "j");
+    assert_eq!(no_saves(press(&mut app, "a")), vec![], "the Queue already plays");
+}
+
+#[test]
+fn capital_a_starts_the_queue_in_listen_when_nothing_plays() {
+    let mut app = all_resolved();
+    assert_eq!(no_saves(press(&mut app, "A")), vec![start(P1, "a1", "Lofi beats to study to", Mode::Listen)]);
+}
+
+#[test]
+fn starting_the_queue_waits_on_its_stream_and_shows_it_as_waiting() {
+    let mut app = home_loaded();
+    assert_eq!(no_saves(press(&mut app, "a")), vec![Effect::Resolve("a1".into())]);
+    assert_eq!(app.queue_finding_stream(), Some(0));
+    assert_eq!(app.waiting(), 1);
+    press(&mut app, "j");
+    assert_eq!(no_saves(press(&mut app, "a")), vec![], "b2 waits for its turn");
+    assert_eq!(
+        resolve_ok(&mut app, "a1"),
+        vec![start(P1, "a1", "Lofi beats to study to", Mode::Watch)]
+    );
+    assert_eq!(app.queue_finding_stream(), None);
+    assert_eq!(app.waiting(), 0);
+}
+
+#[test]
+fn enter_plays_right_away_and_leaves_the_queue_alone() {
+    let mut app = all_resolved();
+    press(&mut app, "a"); // the Queue plays a1
+    app.update(Msg::PlayerStarted { player: P1, result: Ok(()) });
+    press(&mut app, "j");
+    assert_eq!(key(&mut app, Key::Enter), vec![load(P1, "b2", "Rainy jazz cafe", Mode::Watch)]);
+    assert_eq!(queue_ids(&app), vec!["a1"]);
+}
+
+#[test]
+fn after_an_enter_video_the_queue_continues_if_it_was_playing() {
+    let mut app = all_resolved();
+    press(&mut app, "aja"); // the Queue: a1 (playing), b2
+    app.update(Msg::PlayerStarted { player: P1, result: Ok(()) });
+    press(&mut app, "j");
+    key(&mut app, Key::Enter); // c3 right away
+    assert_eq!(
+        ended(&mut app, P1, "c3", Mode::Watch),
+        vec![load(P1, "a1", "Lofi beats to study to", Mode::Watch)],
+        "a1 did not end, so it is still the top of the Queue"
+    );
+    assert_eq!(queue_ids(&app), vec!["a1", "b2"]);
+}
+
+#[test]
+fn after_an_enter_video_the_player_stops_if_the_queue_was_not_playing() {
+    let mut app = queue_b2_c3_while_a1_plays();
+    assert_eq!(ended(&mut app, P1, "a1", Mode::Watch), vec![]);
+    assert_eq!(queue_ids(&app), vec!["b2", "c3"]);
+    assert_eq!(app.queue_playing_row(), None);
+}
+
+#[test]
+fn n_during_an_enter_video_stops_the_player_if_the_queue_was_not_playing() {
+    let mut app = queue_b2_c3_while_a1_plays();
+    assert_eq!(press(&mut app, "n"), vec![Effect::Stop(P1)]);
+    assert_eq!(queue_ids(&app), vec!["b2", "c3"]);
+    assert_eq!(press(&mut app, "n"), vec![], "nothing plays any more");
+}
+
+#[test]
+fn n_during_an_enter_video_continues_the_queue_if_it_was_playing() {
+    let mut app = all_resolved();
+    press(&mut app, "a");
+    app.update(Msg::PlayerStarted { player: P1, result: Ok(()) });
+    press(&mut app, "j");
+    key(&mut app, Key::Enter);
+    assert_eq!(press(&mut app, "n"), vec![load(P1, "a1", "Lofi beats to study to", Mode::Watch)]);
+}
+
+#[test]
+fn a_queue_video_leaves_the_queue_when_it_ends_and_the_next_one_plays() {
+    let mut app = home_loaded();
+    resolve_ok(&mut app, "a1");
+    press(&mut app, "aja"); // a1 plays, b2 waits for its turn
+    app.update(Msg::PlayerStarted { player: P1, result: Ok(()) });
+    assert_eq!(no_saves(ended(&mut app, P1, "a1", Mode::Watch)), vec![Effect::Resolve("b2".into())]);
+    assert_eq!(queue_ids(&app), vec!["b2"]);
+    assert_eq!(app.queue_finding_stream(), Some(0));
+    assert_eq!(resolve_ok(&mut app, "b2"), vec![load(P1, "b2", "Rainy jazz cafe", Mode::Watch)]);
+    assert_eq!(app.queue_playing_row(), Some(0));
+    assert_eq!(no_saves(ended(&mut app, P1, "b2", Mode::Watch)), vec![], "the Queue is empty: the Player stops");
+    assert_eq!(queue_ids(&app), Vec::<String>::new());
+}
+
+#[test]
+fn the_end_is_reported_once_per_video() {
+    let mut app = all_resolved();
+    press(&mut app, "ajaja");
+    app.update(Msg::PlayerStarted { player: P1, result: Ok(()) });
+    assert_eq!(no_saves(ended(&mut app, P1, "a1", Mode::Watch)).len(), 1);
+    assert_eq!(
+        ended(&mut app, P1, "a1", Mode::Watch),
+        vec![],
+        "a late poll of the Video that already ended moves nothing"
+    );
+    assert_eq!(queue_ids(&app), vec!["b2", "c3"]);
+}
+
+#[test]
+fn n_skips_a_queue_video_which_leaves_the_queue() {
+    let mut app = all_resolved();
+    press(&mut app, "aja");
+    app.update(Msg::PlayerStarted { player: P1, result: Ok(()) });
+    assert_eq!(no_saves(press(&mut app, "n")), vec![load(P1, "b2", "Rainy jazz cafe", Mode::Watch)]);
+    assert_eq!(queue_ids(&app), vec!["b2"]);
+}
+
+#[test]
+fn the_next_queue_video_gets_a_fresh_stream() {
+    let mut app = all_resolved();
+    press(&mut app, "aja");
+    app.update(Msg::PlayerStarted { player: P1, result: Ok(()) });
+    app.update(Msg::PlayerStatus { player: P1, result: Ok(Status::default()) });
+    tick(&mut app, 4 * 60 * 60 * 10 + 1); // b2's Stream is now too old
+    let fx = ended(&mut app, P1, "a1", Mode::Watch);
+    assert_eq!(resolves(fx), vec![Effect::Resolve("b2".into())]);
+    assert_eq!(resolve_ok(&mut app, "b2"), vec![load(P1, "b2", "Rainy jazz cafe", Mode::Watch)]);
+}
+
+#[test]
+fn the_queue_tab_shows_the_queue_with_no_player_open() {
+    let mut app = home_loaded();
+    press(&mut app, "jajA"); // b2 waits on its lookup, c3 waits its turn
+    press(&mut app, "5");
+    assert_eq!(app.active_player(), None);
+    assert_eq!(queue_ids(&app), vec!["b2", "c3"]);
+    assert_eq!(app.queue_finding_stream(), Some(0));
+}
+
+#[test]
+fn enter_on_a_queue_row_starts_the_queue_at_that_row() {
+    let mut app = queue_b2_c3_while_a1_plays();
+    press(&mut app, "5j");
+    assert_eq!(app.cursor(), 1);
+    assert_eq!(key(&mut app, Key::Enter), vec![load(P1, "c3", "Synthwave for coding", Mode::Watch)]);
+    assert_eq!(app.queue_playing_row(), Some(1));
+    assert_eq!(
+        no_saves(ended(&mut app, P1, "c3", Mode::Watch)),
+        vec![],
+        "after the last row the Queue stops; it does not wrap to the top"
+    );
+    assert_eq!(queue_ids(&app), vec!["b2"]);
+    assert_eq!(app.queue_playing_row(), None);
+}
+
+#[test]
+fn n_on_the_last_queue_row_stops_the_player() {
+    let mut app = queue_b2_c3_while_a1_plays();
+    press(&mut app, "5j");
+    key(&mut app, Key::Enter); // the Queue plays c3, its last row
+    assert_eq!(no_saves(press(&mut app, "n")), vec![Effect::Stop(P1)]);
+    assert_eq!(queue_ids(&app), vec!["b2"]);
+}
+
+#[test]
+fn d_removes_a_queue_row() {
+    let mut app = queue_b2_c3_while_a1_plays();
+    press(&mut app, "5");
+    assert_eq!(no_saves(press(&mut app, "d")), vec![]);
+    assert_eq!(queue_ids(&app), vec!["c3"]);
+    press(&mut app, "d");
+    assert_eq!(queue_ids(&app), Vec::<String>::new());
+    assert_eq!(press(&mut app, "d"), vec![]);
+}
+
+#[test]
+fn d_on_the_playing_row_lets_the_video_finish_then_the_queue_goes_on() {
+    let mut app = all_resolved();
+    press(&mut app, "ajaja"); // a1 plays; b2, c3
+    app.update(Msg::PlayerStarted { player: P1, result: Ok(()) });
+    press(&mut app, "5");
+    assert_eq!(no_saves(press(&mut app, "d")), vec![], "a1 keeps playing");
+    assert_eq!(queue_ids(&app), vec!["b2", "c3"]);
+    assert_eq!(app.queue_playing_row(), None);
+    assert_eq!(ended(&mut app, P1, "a1", Mode::Watch), vec![load(P1, "b2", "Rainy jazz cafe", Mode::Watch)]);
+    assert_eq!(queue_ids(&app), vec!["b2", "c3"]);
+}
+
+#[test]
+fn d_on_a_row_still_finding_its_stream_plays_the_next_entry() {
+    let mut app = home_loaded();
     resolve_ok(&mut app, "b2");
-    assert_eq!(app.waiting_for_queue(), Vec::<String>::new());
+    press(&mut app, "a"); // the Queue waits on a1's lookup
+    press(&mut app, "ja"); // b2, already resolved
+    press(&mut app, "5");
+    assert_eq!(app.queue_finding_stream(), Some(0));
+    assert_eq!(no_saves(press(&mut app, "d")), vec![start(P1, "b2", "Rainy jazz cafe", Mode::Watch)]);
+    assert_eq!(queue_ids(&app), vec!["b2"]);
+    assert_eq!(app.queue_playing_row(), Some(0));
+    assert_eq!(resolve_ok(&mut app, "a1"), vec![], "a1's late lookup plays nothing");
+}
+
+#[test]
+fn closing_the_player_keeps_the_queue_and_the_next_start_plays_the_top_entry() {
+    let mut app = all_resolved();
+    press(&mut app, "aja"); // a1 plays, b2
+    app.update(Msg::PlayerStarted { player: P1, result: Ok(()) });
+    app.update(Msg::PlayerStatus { player: P1, result: Err("player closed".into()) });
+    assert_eq!(app.active_player(), None);
+    assert_eq!(queue_ids(&app), vec!["a1", "b2"], "a1 did not end");
+    assert_eq!(app.queue_playing_row(), None);
+    press(&mut app, "j");
+    assert_eq!(
+        no_saves(press(&mut app, "a")),
+        vec![start(P2, "a1", "Lofi beats to study to", Mode::Watch)],
+        "nothing plays, so a starts the Queue from the top in a new Player"
+    );
+    assert_eq!(queue_ids(&app), vec!["a1", "b2", "c3"]);
+}
+
+#[test]
+fn a_failed_lookup_for_the_queue_stops_it_and_says_why() {
+    let mut app = home_loaded();
+    press(&mut app, "a");
+    let fx = app.update(Msg::Resolved { id: "a1".into(), result: Err("Video unavailable".into()) });
+    assert_eq!(fx, vec![]);
+    assert!(app.message().unwrap().contains("Video unavailable"));
+    assert_eq!(queue_ids(&app), vec!["a1"]);
+    assert_eq!(app.queue_finding_stream(), None);
+}
+
+#[test]
+fn capital_p_during_the_queue_stops_its_video_and_the_queue_resumes_after() {
+    let mut app = all_resolved();
+    press(&mut app, "aja"); // the Queue: a1 (playing on Player 1), b2
+    app.update(Msg::PlayerStarted { player: P1, result: Ok(()) });
+    at(&mut app, P1, "a1", Mode::Watch, 61.5);
+    press(&mut app, "j");
+    assert_eq!(
+        no_saves(press(&mut app, "P")),
+        vec![Effect::Stop(P1), start(P2, "c3", "Synthwave for coding", Mode::Watch)],
+        "the Queue Video does not play on, unseen, in the old Player"
+    );
+    assert_eq!(app.queue()[0].resume, Some(61.5));
+    app.update(Msg::PlayerStarted { player: P2, result: Ok(()) });
+    assert_eq!(
+        no_saves(ended(&mut app, P2, "c3", Mode::Watch)),
+        vec![load_at(P2, "a1", "Lofi beats to study to", Mode::Watch, 61.5)],
+        "the Queue continues on the Active Player, where a1 stopped"
+    );
+    assert_eq!(no_saves(ended(&mut app, P2, "a1", Mode::Watch)), vec![load(P2, "b2", "Rainy jazz cafe", Mode::Watch)]);
+    assert_eq!(queue_ids(&app), vec!["b2"], "a1 played once");
+}
+
+#[test]
+fn a_queue_video_interrupted_by_enter_resumes_where_it_stopped() {
+    let mut app = all_resolved();
+    press(&mut app, "aja"); // the Queue: a1 (playing), b2
+    app.update(Msg::PlayerStarted { player: P1, result: Ok(()) });
+    at(&mut app, P1, "a1", Mode::Watch, 61.5);
+    press(&mut app, "j");
+    key(&mut app, Key::Enter); // c3 right away
+    at(&mut app, P1, "c3", Mode::Watch, 5.0);
+    press(&mut app, "5");
+    assert_eq!(
+        key(&mut app, Key::Enter),
+        vec![load_at(P1, "a1", "Lofi beats to study to", Mode::Watch, 61.5)]
+    );
+}
+
+#[test]
+fn a_queue_video_whose_player_closed_resumes_where_it_stopped() {
+    let mut app = all_resolved();
+    press(&mut app, "aja"); // the Queue: a1 (playing), b2
+    app.update(Msg::PlayerStarted { player: P1, result: Ok(()) });
+    at(&mut app, P1, "a1", Mode::Watch, 61.5);
+    app.update(Msg::PlayerStatus { player: P1, result: Err("player closed".into()) });
+    press(&mut app, "5");
+    assert_eq!(
+        key(&mut app, Key::Enter),
+        vec![Effect::StartPlayer { player: P2, play: Play { stream: stream("a1", Mode::Watch), title: "Lofi beats to study to".into(), mode: Mode::Watch, start: Some(61.5) } }]
+    );
+}
+
+#[test]
+fn starting_the_queue_at_another_row_keeps_the_stopped_videos_position() {
+    let mut app = all_resolved();
+    press(&mut app, "aja"); // the Queue: a1 (playing), b2
+    app.update(Msg::PlayerStarted { player: P1, result: Ok(()) });
+    at(&mut app, P1, "a1", Mode::Watch, 61.5);
+    press(&mut app, "5j");
+    assert_eq!(no_saves(key(&mut app, Key::Enter)), vec![load(P1, "b2", "Rainy jazz cafe", Mode::Watch)]);
+    press(&mut app, "k");
+    assert_eq!(
+        no_saves(key(&mut app, Key::Enter)),
+        vec![load_at(P1, "a1", "Lofi beats to study to", Mode::Watch, 61.5)]
+    );
+}
+
+#[test]
+fn a_video_that_ended_or_was_skipped_leaves_no_position_behind() {
+    let mut app = all_resolved();
+    press(&mut app, "aja"); // the Queue: a1 (playing), b2
+    app.update(Msg::PlayerStarted { player: P1, result: Ok(()) });
+    at(&mut app, P1, "a1", Mode::Watch, 61.5);
+    ended(&mut app, P1, "a1", Mode::Watch); // b2 plays
+    at(&mut app, P1, "b2", Mode::Watch, 30.0);
+    assert_eq!(no_saves(press(&mut app, "n")), vec![Effect::Stop(P1)], "skipped b2; the Queue is empty");
+    assert!(app.queue().is_empty());
+    assert_eq!(
+        no_saves(press(&mut app, "ka")),
+        vec![load(P1, "a1", "Lofi beats to study to", Mode::Watch)],
+        "a1 added again starts from the beginning"
+    );
+    press(&mut app, "j");
+    press(&mut app, "a");
+    assert_eq!(no_saves(press(&mut app, "n")), vec![load(P1, "b2", "Rainy jazz cafe", Mode::Watch)]);
+    assert!(app.queue().iter().all(|e| e.resume.is_none()));
+}
+
+// ---- the saved Queue, and clearing it --------------------------------------
+
+#[test]
+fn quitting_saves_where_the_playing_queue_video_stopped() {
+    let mut app = all_resolved();
+    press(&mut app, "aja"); // the Queue: a1 (playing), b2
+    app.update(Msg::PlayerStarted { player: P1, result: Ok(()) });
+    at(&mut app, P1, "a1", Mode::Watch, 61.5);
+    let fx = press(&mut app, "q");
+    assert!(app.should_quit());
+    let saved: Vec<_> = fx
+        .iter()
+        .filter_map(|e| match e {
+            Effect::SaveQueue(q) => Some(q.iter().map(|e| e.resume).collect::<Vec<_>>()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(saved, vec![vec![Some(61.5), None]], "a1 resumes at 61.5 s on the next run");
+}
+
+#[test]
+fn ctrl_c_quits_and_saves_like_q() {
+    let mut app = all_resolved();
+    press(&mut app, "a");
+    app.update(Msg::PlayerStarted { player: P1, result: Ok(()) });
+    at(&mut app, P1, "a1", Mode::Watch, 61.5);
+    press(&mut app, "/"); // q would be typed into the Filter
+    let fx = app.update(Msg::Quit);
+    assert!(app.should_quit());
+    assert_eq!(saves(&fx), vec![vec!["a1".to_string()]]);
+}
+
+use kinetube::app::Saved;
+use kinetube::domain::QueueEntry;
+
+/// The Queue saves among `fx`, as the Video IDs each one saves.
+fn saves(fx: &[Effect]) -> Vec<Vec<String>> {
+    fx.iter()
+        .filter_map(|e| match e {
+            Effect::SaveQueue(q) => Some(q.iter().map(|e| e.video.id.clone()).collect()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn every_queue_change_saves_the_queue() {
+    let mut app = all_resolved();
+    assert_eq!(saves(&press(&mut app, "a")), vec![vec!["a1"]], "add");
+    assert_eq!(saves(&press(&mut app, "jA")), vec![vec!["a1", "b2"]], "add in Listen");
+    app.update(Msg::PlayerStarted { player: P1, result: Ok(()) });
+    assert_eq!(saves(&ended(&mut app, P1, "a1", Mode::Watch)), vec![vec!["b2"]], "an ended Video leaves");
+    press(&mut app, "ja");
+    assert_eq!(saves(&press(&mut app, "n")), vec![vec!["c3"]], "a skipped Video leaves");
+    assert_eq!(saves(&press(&mut app, "5d")), vec![Vec::<String>::new()], "d");
+}
+
+#[test]
+fn moving_and_playing_without_a_queue_change_saves_nothing() {
+    let mut app = queue_b2_c3_while_a1_plays();
+    let mut fx = press(&mut app, "5jk");
+    fx.extend(tick(&mut app, 50));
+    fx.extend(key(&mut app, Key::Enter));
+    fx.extend(press(&mut app, "1j"));
+    fx.extend(key(&mut app, Key::Enter));
+    assert_eq!(saves(&fx), Vec::<Vec<String>>::new());
+}
+
+#[test]
+fn a_saved_queue_given_at_startup_is_on_the_queue_tab_and_does_not_play() {
+    let queue = vec![
+        QueueEntry { video: video("b2", "Rainy jazz cafe", "Cafe Music"), mode: Mode::Watch, resume: None },
+        QueueEntry { video: video("c3", "Synthwave for coding", "Neon"), mode: Mode::Listen, resume: None },
+    ];
+    let (mut app, fx) = App::with_saved(Saved { queue: queue.clone(), ..Default::default() });
+    assert_eq!(fx, vec![Effect::LoadFeed(Feed::Home)], "nothing plays and nothing is saved");
+    press(&mut app, "5");
+    assert_eq!(app.queue(), &queue[..]);
+    assert_eq!(app.queue_playing_row(), None);
+    assert_eq!(key(&mut app, Key::Enter), vec![Effect::Resolve("b2".into())], "Enter starts it at a row");
+}
+
+#[test]
+fn capital_c_then_y_clears_the_queue_and_saves_it() {
+    let mut app = queue_b2_c3_while_a1_plays();
+    press(&mut app, "5");
+    assert_eq!(press(&mut app, "C"), vec![]);
+    assert_eq!(app.input_mode(), InputMode::ClearQueue);
+    assert_eq!(queue_ids(&app), vec!["b2", "c3"], "nothing changes until y");
+    assert_eq!(saves(&press(&mut app, "y")), vec![Vec::<String>::new()]);
+    assert_eq!(queue_ids(&app), Vec::<String>::new());
+    assert_eq!(app.input_mode(), InputMode::Normal);
+}
+
+#[test]
+fn capital_c_then_any_other_key_leaves_the_queue_alone() {
+    for k in [Key::Char('n'), Key::Char('d'), Key::Esc, Key::Enter] {
+        let mut app = queue_b2_c3_while_a1_plays();
+        press(&mut app, "5C");
+        assert_eq!(key(&mut app, k), vec![], "{k:?} does nothing but close the question");
+        assert_eq!(queue_ids(&app), vec!["b2", "c3"]);
+        assert_eq!(app.input_mode(), InputMode::Normal);
+    }
+}
+
+#[test]
+fn capital_c_asks_only_on_the_queue_tab() {
+    let mut app = queue_b2_c3_while_a1_plays();
+    press(&mut app, "C");
+    assert_eq!(app.input_mode(), InputMode::Normal);
+    press(&mut app, "y");
+    assert_eq!(queue_ids(&app), vec!["b2", "c3"]);
+}
+
+#[test]
+fn clearing_the_playing_queue_lets_its_video_finish_then_stops() {
+    let mut app = all_resolved();
+    press(&mut app, "aja"); // a1 plays from the Queue; b2
+    app.update(Msg::PlayerStarted { player: P1, result: Ok(()) });
+    assert_eq!(press(&mut app, "5Cy"), vec![Effect::SaveQueue(vec![])], "a1 plays on");
+    assert_eq!(ended(&mut app, P1, "a1", Mode::Watch), vec![]);
+    let fx = press(&mut app, "1ka");
+    assert!(fx.contains(&load(P1, "a1", "Lofi beats to study to", Mode::Watch)), "nothing plays, so a starts the new Queue");
+    assert_eq!(saves(&fx), vec![vec!["a1"]]);
+}
+
+#[test]
+fn keeping_a_resume_position_saves_the_queue() {
+    let mut app = all_resolved();
+    press(&mut app, "aja"); // the Queue: a1 (playing), b2
+    app.update(Msg::PlayerStarted { player: P1, result: Ok(()) });
+    at(&mut app, P1, "a1", Mode::Watch, 61.5);
+    press(&mut app, "j");
+    let fx = key(&mut app, Key::Enter); // c3 right away; a1 stops at 61.5
+    let saved: Vec<_> = fx.iter().filter_map(|e| match e {
+        Effect::SaveQueue(q) => Some(q.iter().map(|e| (e.video.id.clone(), e.resume)).collect::<Vec<_>>()),
+        _ => None,
+    }).collect();
+    assert_eq!(saved, vec![vec![("a1".to_string(), Some(61.5)), ("b2".to_string(), None)]]);
 }
 
 // ---- Look: Theme, Layout, Log ----------------------------------------------
@@ -904,4 +1345,477 @@ fn the_log_keeps_only_the_newest_lines() {
     }
     assert_eq!(app.log().len(), LOG_LINES);
     assert_eq!(app.log().first().unwrap().text, "line 5");
+}
+
+// ---- Quality --------------------------------------------------------------
+
+fn load_720_at(player: PlayerId, id: &str, title: &str, start: Option<f64>) -> Effect {
+    Effect::Load { player, play: Play { stream: format!("https://stream.test/{id}/watch720"), title: title.into(), mode: Mode::Watch, start } }
+}
+
+/// Open the Quality picker and pick 720p, one row below 1080p.
+fn pick_720(app: &mut App) -> Vec<Effect> {
+    press(app, "Qj");
+    key(app, Key::Enter)
+}
+
+#[test]
+fn q_opens_the_quality_picker_on_the_current_quality() {
+    let mut app = home_loaded();
+    assert_eq!(app.quality(), Quality::P1080, "Quality starts at 1080p");
+    assert_eq!(press(&mut app, "Q"), vec![]);
+    assert_eq!(app.input_mode(), InputMode::Quality);
+    assert_eq!(app.quality_cursor(), 0);
+    press(&mut app, "jjj");
+    assert_eq!(app.quality_cursor(), 3, "360p");
+    press(&mut app, "jk");
+    assert_eq!(app.quality_cursor(), 2);
+}
+
+#[test]
+fn esc_closes_the_picker_with_no_change() {
+    let mut app = playing_a1();
+    press(&mut app, "Qj");
+    assert_eq!(key(&mut app, Key::Esc), vec![]);
+    assert_eq!(app.input_mode(), InputMode::Normal);
+    assert_eq!(app.quality(), Quality::P1080);
+}
+
+#[test]
+fn picking_a_quality_saves_it_and_restarts_the_active_video_where_it_is() {
+    let mut app = playing_a1();
+    at(&mut app, P1, "a1", Mode::Watch, 42.0);
+    let fx = pick_720(&mut app);
+    assert_eq!(
+        fx,
+        vec![Effect::SaveQuality(Quality::P720), load_720_at(P1, "a1", "Lofi beats to study to", Some(42.0))]
+    );
+    assert_eq!(app.input_mode(), InputMode::Normal);
+    assert_eq!(app.quality(), Quality::P720);
+}
+
+#[test]
+fn a_second_quality_change_before_the_next_poll_keeps_the_position() {
+    let mut app = playing_a1();
+    at(&mut app, P1, "a1", Mode::Watch, 42.0);
+    pick_720(&mut app);
+    press(&mut app, "Qk"); // back to 1080p before any poll of the 720p Stream
+    assert_eq!(
+        key(&mut app, Key::Enter),
+        vec![Effect::SaveQuality(Quality::P1080), load_at(P1, "a1", "Lofi beats to study to", Mode::Watch, 42.0)]
+    );
+}
+
+#[test]
+fn a_quality_change_right_after_a_resume_starts_at_the_resume_position() {
+    let mut app = all_resolved();
+    press(&mut app, "aja"); // the Queue: a1 (playing), b2
+    app.update(Msg::PlayerStarted { player: P1, result: Ok(()) });
+    at(&mut app, P1, "a1", Mode::Watch, 61.5);
+    press(&mut app, "5j");
+    key(&mut app, Key::Enter); // b2
+    at(&mut app, P1, "b2", Mode::Watch, 10.0);
+    press(&mut app, "k");
+    key(&mut app, Key::Enter); // a1 again, at 61.5; no poll of it yet
+    assert_eq!(
+        pick_720(&mut app),
+        vec![Effect::SaveQuality(Quality::P720), load_720_at(P1, "a1", "Lofi beats to study to", Some(61.5))]
+    );
+}
+
+/// More than 4 hours of Ticks: every Stream looked up so far is too old.
+const FOUR_HOURS: usize = 4 * 60 * 60 * 10 + 1;
+
+#[test]
+fn a_quality_change_on_an_old_stream_looks_it_up_then_restarts_where_the_video_is() {
+    let mut app = playing_a1();
+    tick(&mut app, FOUR_HOURS);
+    at(&mut app, P1, "a1", Mode::Watch, 42.0);
+    assert_eq!(pick_720(&mut app), vec![Effect::SaveQuality(Quality::P720), Effect::Resolve("a1".into())]);
+    at(&mut app, P1, "a1", Mode::Watch, 50.0); // the Video plays on during the lookup
+    assert_eq!(resolve_ok(&mut app, "a1"), vec![load_720_at(P1, "a1", "Lofi beats to study to", Some(50.0))]);
+}
+
+#[test]
+fn picking_a_quality_with_nothing_playing_only_saves_it() {
+    let mut app = home_loaded();
+    assert_eq!(pick_720(&mut app), vec![Effect::SaveQuality(Quality::P720)]);
+}
+
+#[test]
+fn a_listen_video_does_not_restart_for_a_new_quality() {
+    let mut app = home_loaded();
+    resolve_ok(&mut app, "a1");
+    press(&mut app, "l");
+    at(&mut app, P1, "a1", Mode::Listen, 42.0);
+    assert_eq!(pick_720(&mut app), vec![Effect::SaveQuality(Quality::P720)]);
+}
+
+#[test]
+fn a_later_queue_video_plays_in_the_new_quality() {
+    let mut app = home_loaded();
+    resolve_ok(&mut app, "a1");
+    resolve_ok(&mut app, "b2");
+    press(&mut app, "a"); // the Queue starts on a1 at 1080p
+    press(&mut app, "ja");
+    pick_720(&mut app);
+    // a1 restarted at 720p, so its end comes for the 720p Stream.
+    let fx = app.update(Msg::PlayerStatus {
+        player: P1,
+        result: Ok(Status {
+            stream: Some("https://stream.test/a1/watch720".into()),
+            ended: true,
+            ..Default::default()
+        }),
+    });
+    assert_eq!(no_saves(fx), vec![load_720_at(P1, "b2", "Rainy jazz cafe", None)]);
+}
+
+#[test]
+fn a_saved_quality_is_used_from_the_start() {
+    let (mut app, _) = App::with_saved(Saved { quality: Quality::P720, ..Default::default() });
+    app.update(Msg::FeedLoaded { feed: Feed::Home, result: Ok(three()) });
+    resolve_ok(&mut app, "a1");
+    let fx = key(&mut app, Key::Enter);
+    assert_eq!(
+        fx,
+        vec![Effect::StartPlayer { player: P1, play: Play { stream: "https://stream.test/a1/watch720".into(), title: "Lofi beats to study to".into(), mode: Mode::Watch, start: None } }]
+    );
+    press(&mut app, "Q");
+    assert_eq!(app.quality_cursor(), 1, "the picker opens on 720p");
+}
+
+#[test]
+fn the_picker_knows_how_tall_the_playing_video_goes() {
+    let mut app = home_loaded();
+    assert_eq!(app.playing_tops_out(), None, "nothing plays");
+    app.update(Msg::Resolved {
+        id: "a1".into(),
+        result: Ok(Resolved {
+            watch: vec![WatchStream { height: 480, url: "https://stream.test/a1/watch480".into() }],
+            ..resolved("a1")
+        }),
+    });
+    key(&mut app, Key::Enter);
+    assert_eq!(app.playing_tops_out(), Some(480));
+}
+
+// ---- the TV Player -----------------------------------------------------------
+
+use kinetube::domain::{FoundTv, Tv};
+
+fn living_room() -> Tv {
+    Tv { address: "192.168.1.172:8060".into(), serial: "X026009ABC12".into() }
+}
+
+/// Home loaded and all three Videos resolved, with the TV saved by an earlier run.
+fn with_tv() -> App {
+    let (mut app, _) = App::with_saved(Saved { tv: Some(living_room()), ..Default::default() });
+    app.update(Msg::FeedLoaded { feed: Feed::Home, result: Ok(three()) });
+    for id in ["a1", "b2", "c3"] {
+        resolve_ok(&mut app, id);
+    }
+    app
+}
+
+fn start_tv(player: PlayerId, id: &str, title: &str) -> Effect {
+    Effect::StartTvPlayer { player, tv: living_room(), play: Play { stream: stream(id, Mode::Watch), title: title.into(), mode: Mode::Watch, start: None } }
+}
+
+#[test]
+fn t_starts_a_tv_player_on_the_saved_tv_and_makes_it_active() {
+    let mut app = with_tv();
+    assert_eq!(press(&mut app, "t"), vec![start_tv(P1, "a1", "Lofi beats to study to")]);
+    assert_eq!(app.active_player(), Some(P1));
+    app.update(Msg::PlayerStarted { player: P1, result: Ok(()) });
+    press(&mut app, "j");
+    assert_eq!(no_saves(press(&mut app, "a")), vec![], "the TV plays a1, so b2 waits in the Queue");
+    assert_eq!(key(&mut app, Key::Enter), vec![load(P1, "b2", "Rainy jazz cafe", Mode::Watch)], "Enter goes to the TV");
+}
+
+#[test]
+fn the_queue_advances_on_the_tv() {
+    let mut app = with_tv();
+    press(&mut app, "t");
+    app.update(Msg::PlayerStarted { player: P1, result: Ok(()) });
+    press(&mut app, "j");
+    press(&mut app, "a");
+    press(&mut app, "j");
+    press(&mut app, "a");
+    press(&mut app, "5");
+    assert_eq!(no_saves(key(&mut app, Key::Enter)), vec![load(P1, "b2", "Rainy jazz cafe", Mode::Watch)], "the Queue starts on the TV");
+    assert_eq!(no_saves(ended(&mut app, P1, "b2", Mode::Watch)), vec![load(P1, "c3", "Synthwave for coding", Mode::Watch)]);
+    assert_eq!(queue_ids(&app), vec!["c3"]);
+}
+
+#[test]
+fn p_switches_between_the_tv_and_iina() {
+    let mut app = with_tv();
+    key(&mut app, Key::Enter);
+    assert_eq!(press(&mut app, "jt"), vec![Effect::FetchThumbnail("b2".into()), start_tv(P2, "b2", "Rainy jazz cafe")]);
+    press(&mut app, "p");
+    assert_eq!(app.active_player(), Some(P1));
+    assert_eq!(key(&mut app, Key::Right), vec![Effect::Seek(P1, 10.0)]);
+    press(&mut app, "p");
+    assert_eq!(key(&mut app, Key::Char(
+' '
+)), vec![Effect::TogglePause(P2)]);
+}
+
+fn last_log(app: &App) -> String {
+    app.log().last().map(|l| l.text.clone()).unwrap_or_default()
+}
+
+#[test]
+fn l_with_the_tv_active_only_writes_a_log_line() {
+    let mut app = with_tv();
+    press(&mut app, "t");
+    app.update(Msg::PlayerStarted { player: P1, result: Ok(()) });
+    press(&mut app, "j");
+    assert_eq!(press(&mut app, "l"), vec![]);
+    assert_eq!(last_log(&app), "Listen plays on this computer only");
+}
+
+#[test]
+fn a_listen_queue_entry_plays_in_watch_on_the_tv() {
+    let mut app = with_tv();
+    press(&mut app, "t");
+    app.update(Msg::PlayerStarted { player: P1, result: Ok(()) });
+    press(&mut app, "j");
+    press(&mut app, "A");
+    press(&mut app, "5");
+    assert_eq!(no_saves(key(&mut app, Key::Enter)), vec![load(P1, "b2", "Rainy jazz cafe", Mode::Watch)]);
+    assert_eq!(last_log(&app), "“Rainy jazz cafe” plays in Watch: Listen plays on this computer only");
+}
+
+/// The TV reports that its kinetube app exited while on this Stream.
+fn app_exited(app: &mut App, player: PlayerId, id: &str) -> Vec<Effect> {
+    app.update(Msg::PlayerStatus {
+        player,
+        result: Ok(Status { stream: Some(stream(id, Mode::Watch)), stopped: true, ..Default::default() }),
+    })
+}
+
+#[test]
+fn an_exited_tv_app_keeps_the_queue_and_the_next_play_starts_it_again() {
+    let mut app = with_tv();
+    press(&mut app, "t");
+    app.update(Msg::PlayerStarted { player: P1, result: Ok(()) });
+    press(&mut app, "j");
+    press(&mut app, "a");
+    press(&mut app, "j");
+    press(&mut app, "a");
+    press(&mut app, "5");
+    key(&mut app, Key::Enter);
+    at(&mut app, P1, "b2", Mode::Watch, 42.0);
+    let fx = app_exited(&mut app, P1, "b2");
+    assert_eq!(no_saves(fx), vec![], "nothing plays next");
+    assert_eq!(queue_ids(&app), vec!["b2", "c3"], "the Queue is kept");
+    assert_eq!(app.queue()[0].resume, Some(42.0), "where b2 stopped");
+    assert_eq!(app.queue_playing_row(), None);
+    assert_eq!(app.active_player(), Some(P1), "the TV Player stays");
+    assert_eq!(no_saves(app_exited(&mut app, P1, "b2")), vec![], "a later poll changes nothing");
+    assert_eq!(
+        no_saves(key(&mut app, Key::Enter)),
+        vec![load_at(P1, "b2", "Rainy jazz cafe", Mode::Watch, 42.0)],
+        "starting the Queue again goes to the TV, which opens its app"
+    );
+}
+
+fn found(tv: Tv, name: &str, has_app: bool) -> FoundTv {
+    FoundTv { tv, name: name.into(), has_app }
+}
+
+fn express() -> FoundTv {
+    found(Tv { address: "192.168.1.130:8060".into(), serial: "X0EXPRESS".into() }, "Roku Express", false)
+}
+
+#[test]
+fn the_first_t_scans_for_a_tv_with_the_app_and_saves_it() {
+    let mut app = all_resolved();
+    assert_eq!(press(&mut app, "t"), vec![Effect::FindTvs]);
+    assert_eq!(app.active_player(), None);
+    let fx = app.update(Msg::TvsFound(vec![express(), found(living_room(), "Living Room", true)]));
+    assert_eq!(fx, vec![Effect::SaveTv(living_room()), start_tv(P1, "a1", "Lofi beats to study to")]);
+}
+
+#[test]
+fn a_scan_without_a_tv_with_the_app_says_so_in_the_log() {
+    let mut app = all_resolved();
+    press(&mut app, "t");
+    assert_eq!(app.update(Msg::TvsFound(vec![express()])), vec![]);
+    assert_eq!(last_log(&app), "No Roku with the kinetube app answered (Roku Express: developer mode off)");
+    assert_eq!(app.update(Msg::TvsFound(vec![])), vec![], "nobody waits for a second scan");
+}
+
+#[test]
+fn a_saved_tv_that_does_not_answer_is_scanned_for_once() {
+    let mut app = with_tv();
+    press(&mut app, "t");
+    let fx = app.update(Msg::PlayerStarted { player: P1, result: Err("the TV did not answer".into()) });
+    assert_eq!(fx, vec![Effect::ForgetPlayer(P1), Effect::FindTvs]);
+    assert_eq!(app.active_player(), None);
+    let moved = Tv { address: "192.168.1.99:8060".into(), ..living_room() };
+    let fx = app.update(Msg::TvsFound(vec![found(moved.clone(), "Living Room", true)]));
+    let start = Effect::StartTvPlayer { player: P2, tv: moved.clone(), play: Play { stream: stream("a1", Mode::Watch), title: "Lofi beats to study to".into(), mode: Mode::Watch, start: None } };
+    assert_eq!(fx, vec![Effect::SaveTv(moved), start]);
+    assert_eq!(app.update(Msg::PlayerStarted { player: P2, result: Err("the TV did not answer".into()) }), vec![Effect::ForgetPlayer(P2)], "no second scan");
+}
+
+// ---- switching between TVs ----------------------------------------------------
+
+fn bedroom() -> Tv {
+    Tv { address: "192.168.1.180:8060".into(), serial: "X0BEDROOM".into() }
+}
+
+/// The TV Player plays a1 on the Living Room TV.
+fn tv_playing() -> App {
+    let mut app = with_tv();
+    press(&mut app, "t");
+    app.update(Msg::PlayerStarted { player: P1, result: Ok(()) });
+    app
+}
+
+#[test]
+fn t_with_a_tv_player_running_opens_the_tv_list_and_scans() {
+    let mut app = tv_playing();
+    assert_eq!(press(&mut app, "t"), vec![Effect::FindTvs]);
+    assert_eq!(app.input_mode(), InputMode::Tvs);
+    assert_eq!(app.tv_list(), None, "still scanning");
+}
+
+fn three_rokus() -> Vec<FoundTv> {
+    vec![express(), found(living_room(), "Living Room", true), found(bedroom(), "Bedroom", true)]
+}
+
+#[test]
+fn the_scan_fills_the_tv_list_with_the_cursor_on_the_current_tv() {
+    let mut app = tv_playing();
+    press(&mut app, "t");
+    assert_eq!(app.update(Msg::TvsFound(three_rokus())), vec![]);
+    assert_eq!(app.tv_list(), Some(&three_rokus()[..]));
+    assert_eq!(app.tv_cursor(), 1, "the Living Room TV plays now");
+    assert_eq!(app.input_mode(), InputMode::Tvs);
+}
+
+#[test]
+fn esc_closes_the_tv_list_and_changes_nothing() {
+    let mut app = tv_playing();
+    press(&mut app, "t");
+    app.update(Msg::TvsFound(three_rokus()));
+    press(&mut app, "j");
+    assert_eq!(key(&mut app, Key::Esc), vec![]);
+    assert_eq!(app.input_mode(), InputMode::Normal);
+    assert_eq!(app.saved_tv(), Some(&living_room()));
+    assert_eq!(app.active_player(), Some(P1));
+}
+
+#[test]
+fn a_roku_without_the_app_cannot_be_picked() {
+    let mut app = tv_playing();
+    press(&mut app, "t");
+    app.update(Msg::TvsFound(three_rokus()));
+    press(&mut app, "kk");
+    assert_eq!(app.tv_cursor(), 0, "the Roku Express row");
+    assert_eq!(key(&mut app, Key::Enter), vec![]);
+    assert_eq!(app.input_mode(), InputMode::Tvs, "the list stays open");
+    assert_eq!(app.message(), Some("Roku Express: developer mode off"));
+    assert_eq!(app.saved_tv(), Some(&living_room()));
+}
+
+#[test]
+fn picking_another_tv_saves_it_and_continues_the_video_there() {
+    let mut app = tv_playing();
+    at(&mut app, P1, "a1", Mode::Watch, 83.0);
+    press(&mut app, "t");
+    app.update(Msg::TvsFound(three_rokus()));
+    press(&mut app, "j");
+    let start = Effect::StartTvPlayer { player: P2, tv: bedroom(), play: Play { stream: stream("a1", Mode::Watch), title: "Lofi beats to study to".into(), mode: Mode::Watch, start: Some(83.0) } };
+    assert_eq!(key(&mut app, Key::Enter), vec![Effect::SaveTv(bedroom()), Effect::Stop(P1), Effect::ForgetPlayer(P1), start]);
+    assert_eq!(app.input_mode(), InputMode::Normal);
+    assert_eq!(app.saved_tv(), Some(&bedroom()));
+    assert_eq!(app.active_player(), Some(P2));
+    assert_eq!(app.player_count(), (1, 1), "the old TV Player is gone");
+}
+
+#[test]
+fn the_queue_goes_on_on_the_new_tv() {
+    let mut app = tv_playing();
+    press(&mut app, "j");
+    press(&mut app, "a");
+    press(&mut app, "j");
+    press(&mut app, "a");
+    press(&mut app, "5");
+    key(&mut app, Key::Enter);
+    at(&mut app, P1, "b2", Mode::Watch, 42.0);
+    press(&mut app, "t");
+    app.update(Msg::TvsFound(three_rokus()));
+    press(&mut app, "j");
+    key(&mut app, Key::Enter);
+    app.update(Msg::PlayerStarted { player: P2, result: Ok(()) });
+    assert_eq!(app.queue_playing_row(), Some(0));
+    assert_eq!(no_saves(ended(&mut app, P2, "b2", Mode::Watch)), vec![load(P2, "c3", "Synthwave for coding", Mode::Watch)]);
+}
+
+/// The Queue plays b2 on the Living Room TV, with c3 after it, and the TV
+/// list is open on the Bedroom TV after `FOUR_HOURS`: every Stream is old.
+fn old_streams_and_the_bedroom_tv_picked() -> (App, Vec<Effect>) {
+    let mut app = tv_playing();
+    press(&mut app, "jaja5");
+    key(&mut app, Key::Enter); // the Queue plays b2
+    tick(&mut app, FOUR_HOURS);
+    at(&mut app, P1, "b2", Mode::Watch, 42.0);
+    press(&mut app, "t");
+    app.update(Msg::TvsFound(three_rokus()));
+    press(&mut app, "j");
+    let fx = key(&mut app, Key::Enter);
+    (app, fx)
+}
+
+#[test]
+fn switching_tvs_on_an_old_stream_looks_it_up_first_and_the_old_tv_plays_on() {
+    let (mut app, fx) = old_streams_and_the_bedroom_tv_picked();
+    assert_eq!(fx, vec![Effect::SaveTv(bedroom()), Effect::Resolve("b2".into())]);
+    assert_eq!(app.active_player(), Some(P1), "the old TV plays on during the lookup");
+    assert_eq!(app.queue_playing_row(), Some(0));
+    at(&mut app, P1, "b2", Mode::Watch, 50.0);
+    let start = Effect::StartTvPlayer { player: P2, tv: bedroom(), play: Play { stream: stream("b2", Mode::Watch), title: "Rainy jazz cafe".into(), mode: Mode::Watch, start: Some(50.0) } };
+    assert_eq!(
+        no_saves(resolve_ok(&mut app, "b2")),
+        vec![Effect::Stop(P1), Effect::ForgetPlayer(P1), start],
+        "the Video continues on the new TV where it has got to"
+    );
+    assert_eq!(app.active_player(), Some(P2));
+}
+
+#[test]
+fn the_queue_goes_on_after_a_switch_that_waited_for_a_stream() {
+    let (mut app, _) = old_streams_and_the_bedroom_tv_picked();
+    resolve_ok(&mut app, "b2");
+    app.update(Msg::PlayerStarted { player: P2, result: Ok(()) });
+    assert_eq!(app.queue_playing_row(), Some(0));
+    assert_eq!(resolves(ended(&mut app, P2, "b2", Mode::Watch)), vec![Effect::Resolve("c3".into())]);
+    assert_eq!(resolve_ok(&mut app, "c3"), vec![load(P2, "c3", "Synthwave for coding", Mode::Watch)]);
+}
+
+#[test]
+fn a_failed_lookup_for_a_tv_switch_leaves_the_old_tv_playing() {
+    let (mut app, _) = old_streams_and_the_bedroom_tv_picked();
+    let fx = app.update(Msg::Resolved { id: "b2".into(), result: Err("Video unavailable".into()) });
+    assert_eq!(fx, vec![]);
+    assert!(app.message().unwrap().contains("Video unavailable"));
+    assert_eq!(app.active_player(), Some(P1));
+    assert_eq!(app.queue_playing_row(), Some(0), "the Queue still plays on the old TV");
+    press(&mut app, "j");
+    assert_eq!(no_saves(press(&mut app, "a")), vec![], "a adds to the playing Queue");
+}
+
+#[test]
+fn picking_the_tv_that_plays_now_changes_nothing() {
+    let mut app = tv_playing();
+    press(&mut app, "t");
+    app.update(Msg::TvsFound(three_rokus()));
+    assert_eq!(key(&mut app, Key::Enter), vec![]);
+    assert_eq!(app.input_mode(), InputMode::Normal);
+    assert_eq!(app.active_player(), Some(P1));
 }
