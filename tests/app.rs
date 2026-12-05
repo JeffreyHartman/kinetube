@@ -1850,7 +1850,7 @@ fn old_streams_and_the_bedroom_tv_picked() -> (App, Vec<Effect>) {
 #[test]
 fn switching_tvs_on_an_old_stream_looks_it_up_first_and_the_old_tv_plays_on() {
     let (mut app, fx) = old_streams_and_the_bedroom_tv_picked();
-    assert_eq!(fx, vec![Effect::SaveTv(bedroom()), Effect::Resolve("b2".into())]);
+    assert_eq!(fx, vec![Effect::SaveTv(bedroom())], "it waits for the Prefetch that started when b2's Stream got old");
     assert_eq!(app.active_player(), Some(P1), "the old TV plays on during the lookup");
     assert_eq!(app.queue_playing_row(), Some(0));
     at(&mut app, P1, "b2", Mode::Watch, 50.0);
@@ -1893,4 +1893,84 @@ fn picking_the_tv_that_plays_now_changes_nothing() {
     assert_eq!(key(&mut app, Key::Enter), vec![]);
     assert_eq!(app.input_mode(), InputMode::Normal);
     assert_eq!(app.active_player(), Some(P1));
+}
+
+// ---- Prefetch of the Queue --------------------------------------------------
+
+/// Home loaded, with the Queue b2, c3 saved by an earlier run. Nothing plays.
+fn saved_queue_b2_c3() -> App {
+    let queue = vec![
+        QueueEntry { video: video("b2", "Rainy jazz cafe", "Cafe Music"), mode: Mode::Watch, resume: None },
+        QueueEntry { video: video("c3", "Synthwave for coding", "Neon"), mode: Mode::Watch, resume: None },
+    ];
+    let (mut app, _) = App::with_saved(Saved { queue, ..Default::default() });
+    app.update(Msg::FeedLoaded { feed: Feed::Home, result: Ok(three()) });
+    app
+}
+
+#[test]
+fn queue_entries_are_prefetched_one_at_a_time_in_queue_order() {
+    let mut app = saved_queue_b2_c3();
+    assert_eq!(resolves(tick(&mut app, 1)), vec![Effect::Prefetch("b2".into())]);
+    assert_eq!(resolves(tick(&mut app, 3)), vec![], "b2 is still being looked up");
+    resolve_ok(&mut app, "b2");
+    assert_eq!(resolves(tick(&mut app, 1)), vec![Effect::Prefetch("c3".into())]);
+    resolve_ok(&mut app, "c3");
+    assert_eq!(resolves(tick(&mut app, 3)), vec![], "every Queue entry has a fresh Stream");
+}
+
+#[test]
+fn the_queue_waits_while_another_lookup_runs() {
+    let mut app = saved_queue_b2_c3();
+    assert_eq!(resolves(key(&mut app, Key::Enter)), vec![Effect::Resolve("a1".into())]);
+    assert_eq!(resolves(tick(&mut app, 3)), vec![], "a1's lookup runs");
+    resolve_ok(&mut app, "a1");
+    assert_eq!(resolves(tick(&mut app, 1)), vec![Effect::Prefetch("b2".into())]);
+}
+
+#[test]
+fn a_queue_prefetch_is_not_cancelled_when_the_cursor_rests_elsewhere() {
+    let mut app = saved_queue_b2_c3();
+    assert_eq!(resolves(tick(&mut app, 1)), vec![Effect::Prefetch("b2".into())]);
+    let fx = tick(&mut app, PREFETCH_REST);
+    assert!(!fx.contains(&Effect::CancelPrefetch("b2".into())), "{fx:?}");
+    assert_eq!(resolves(fx), vec![], "a1 waits: only one Prefetch at a time");
+    resolve_ok(&mut app, "b2");
+    assert_eq!(resolves(tick(&mut app, 1)), vec![Effect::Prefetch("a1".into())], "the cursor's Video comes before the rest of the Queue");
+}
+
+#[test]
+fn the_queue_is_prefetched_from_the_row_that_plays_downwards_then_above_it() {
+    let queue = ["a1", "b2", "c3"]
+        .map(|id| QueueEntry { video: video(id, id, "Somebody"), mode: Mode::Watch, resume: None })
+        .to_vec();
+    let (mut app, _) = App::with_saved(Saved { queue, ..Default::default() });
+    app.update(Msg::FeedLoaded { feed: Feed::Home, result: Ok(three()) });
+    press(&mut app, "5j");
+    assert_eq!(resolves(key(&mut app, Key::Enter)), vec![Effect::Resolve("b2".into())], "the Queue starts at b2");
+    resolve_ok(&mut app, "b2");
+    assert_eq!(resolves(tick(&mut app, 1)), vec![Effect::Prefetch("c3".into())]);
+    resolve_ok(&mut app, "c3");
+    assert_eq!(resolves(tick(&mut app, 1)), vec![Effect::Prefetch("a1".into())]);
+}
+
+#[test]
+fn a_queue_entry_whose_lookup_failed_is_not_prefetched_again() {
+    let mut app = saved_queue_b2_c3();
+    tick(&mut app, 1);
+    app.update(Msg::Resolved { id: "b2".into(), result: Err("Video unavailable".into()) });
+    assert_eq!(resolves(tick(&mut app, 1)), vec![Effect::Prefetch("c3".into())]);
+    resolve_ok(&mut app, "c3");
+    assert_eq!(resolves(tick(&mut app, 3)), vec![]);
+}
+
+#[test]
+fn a_queue_entry_whose_stream_got_old_is_prefetched_again() {
+    let mut app = saved_queue_b2_c3();
+    for id in ["b2", "c3"] {
+        tick(&mut app, 1);
+        resolve_ok(&mut app, id);
+    }
+    press(&mut app, "5"); // no Video under the cursor to Prefetch
+    assert_eq!(resolves(tick(&mut app, FOUR_HOURS)), vec![Effect::Prefetch("b2".into())]);
 }

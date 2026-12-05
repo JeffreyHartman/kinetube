@@ -20,7 +20,7 @@
 
 **Stream**: the playable address of a Video in one Mode. A Stream expires after a few hours.
 
-**Prefetch**: looking up a Video's Streams while it is highlighted, before play is pressed, so playback starts without waiting. A Prefetch starts once the cursor rests on a Video. It is cancelled when the cursor rests on another Video, unless a play is waiting for it.
+**Prefetch**: looking up a Video's Streams before play is pressed, so playback starts without waiting. A Prefetch starts once the cursor rests on a Video. It is cancelled when the cursor rests on another Video, unless a play is waiting for it or the Video is in the Queue. When no lookup runs, every Queue entry without a fresh Stream is Prefetched too, one at a time, from the row that plays downwards and then the rows above it. Only one Prefetch runs at a time.
 
 **Player**: one video player that kinetube controls: a window on this computer, or a TV. There can be several. A Player plays one Video at a time and keeps no list of its own. Closing a Player loses nothing.
 

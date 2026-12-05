@@ -1141,6 +1141,7 @@ impl App {
                 }
             }
         }
+        fx.extend(self.prefetch_queue());
         if self.ticks % POLL_EVERY_TICKS == 0 {
             for p in self.players.iter_mut().filter(|p| !p.polling) {
                 p.polling = true;
@@ -1150,13 +1151,33 @@ impl App {
         fx
     }
 
+    /// Prefetch the next Queue entry without a fresh Stream, from the row
+    /// that plays downwards and then the rows above it. Only when no lookup
+    /// runs: one lookup is ~7 s of CPU, 30 s or more while a Video plays.
+    fn prefetch_queue(&mut self) -> Option<Effect> {
+        if self.prefetching.is_some() || !self.in_flight.is_empty() || self.queue.is_empty() {
+            return None;
+        }
+        let from = self.queue_row.min(self.queue.len() - 1);
+        let rows = (from..self.queue.len()).chain(0..from);
+        let id = rows
+            .map(|i| &self.queue[i].video.id)
+            .find(|id| self.fresh(id).is_none() && !self.failed.contains_key(*id))?
+            .clone();
+        self.in_flight.insert(id.clone());
+        self.prefetching = Some(id.clone());
+        Some(Effect::Prefetch(id))
+    }
+
     /// The cursor has rested on another Video, so the running Prefetch is
-    /// wasted CPU, unless a play is waiting for it. No Video under the
-    /// cursor (the Queue tab, a Filter with no matches) is not a new choice.
+    /// wasted CPU, unless a play is waiting for it or its Video is in the
+    /// Queue. No Video under the cursor (the Queue tab, a Filter with no
+    /// matches) is not a new choice.
     fn cancel_abandoned_prefetch(&mut self) -> Option<Effect> {
         let id = self.prefetching.as_ref()?;
         let elsewhere = self.selected().is_some_and(|v| &v.id != id);
-        if !elsewhere || self.play_waits_for(id) {
+        let queued = self.queue.iter().any(|e| &e.video.id == id);
+        if !elsewhere || queued || self.play_waits_for(id) {
             return None;
         }
         let id = self.prefetching.take()?;

@@ -17,11 +17,11 @@ kinetube runs `yt-dlp -J` itself (`ytdlp::YtDlp::resolve`). One call returns the
 - **Watch:** one format per height with H.264 (`avc1`) video *and* audio. English audio comes first across all heights (YouTube adds dubbed tracks), then HLS within a height. Above 360p, YouTube's combined streams are all HLS. `Resolved::stream` picks the height for the Quality: the tallest at or below it, else the shortest.
 - **Listen:** audio only. It prefers English, then m4a, then bitrate.
 
-The Player receives a direct Stream URL and runs with `ytdl=no`. Prefetch starts the lookup when the cursor rests on a Video.
+The Player receives a direct Stream URL and runs with `ytdl=no`. Prefetch starts the lookup when the cursor rests on a Video, and for each Queue entry. yt-dlp runs with `--no-check-formats`: its own format test waits 2 s and downloads part of a Stream, and kinetube does not use the format yt-dlp would pick.
 
 ## Consequences
 
 - Watch quality tops out at YouTube's combined HLS streams, which reach 1080p. That's enough for the target screens.
-- Streams expire after about 6 hours. A Queue entry added hours earlier may fail to play. The app looks up a Stream again after 4 hours, but only when the entry is played from a list, not from the Queue.
+- Streams expire after about 6 hours. The app looks up a Stream again after 4 hours. Queue entries are Prefetched one at a time whenever no lookup runs, and again once their Stream is 4 hours old, so the Queue rarely waits for a lookup.
 - yt-dlp stays the only code that gets Streams. When YouTube changes, update yt-dlp, not kinetube. Details now come from the watch page; see 0003.
 - On macOS, yt-dlp must be the folder build (`yt-dlp_macos.zip`). The single-file build unpacks itself into a new temp folder on every run, and XProtect rescans it each time, which adds about 30 seconds per call.

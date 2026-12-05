@@ -1,5 +1,5 @@
 use kinetube::domain::Feed;
-use kinetube::ytdlp::{feed_target, parse_feed};
+use kinetube::ytdlp::{feed_target, parse_feed, resolve_args};
 
 fn fixture(name: &str) -> String {
     std::fs::read_to_string(format!("tests/fixtures/{name}")).unwrap()
@@ -58,4 +58,13 @@ fn each_feed_maps_to_a_ytdlp_target() {
         }),
         format!("{chan}/search?query=rain%20%26%20jazz")
     );
+}
+
+#[test]
+fn a_lookup_skips_ytdlps_format_test() {
+    // kinetube chooses the Streams itself (parse_resolved). yt-dlp's own
+    // format test waits 2 s and downloads part of a Stream on every lookup.
+    let args = resolve_args("abc123");
+    assert!(args.contains(&"--no-check-formats".to_string()), "{args:?}");
+    assert_eq!(args.last().map(String::as_str), Some("https://www.youtube.com/watch?v=abc123"));
 }

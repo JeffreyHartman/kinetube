@@ -278,10 +278,21 @@ impl YtDlp {
     }
 
     async fn resolve_at(&self, video_id: &str, priority: Priority) -> Result<crate::domain::Resolved> {
-        let url = format!("https://www.youtube.com/watch?v={video_id}");
-        let json = self.run(&["-J".into(), "--no-playlist".into(), url], priority).await?;
+        let json = self.run(&resolve_args(video_id), priority).await?;
         parse_resolved(&json)
     }
+}
+
+/// yt-dlp arguments for one Video's lookup. `--no-check-formats`: kinetube
+/// chooses the Streams itself (`parse_resolved`), and yt-dlp's format test
+/// waits 2 s and downloads part of a Stream on every lookup.
+pub fn resolve_args(video_id: &str) -> Vec<String> {
+    vec![
+        "-J".into(),
+        "--no-playlist".into(),
+        "--no-check-formats".into(),
+        format!("https://www.youtube.com/watch?v={video_id}"),
+    ]
 }
 
 #[derive(Clone, Copy)]
