@@ -1285,10 +1285,8 @@ impl App {
 
     /// Play the Queue entry at `queue_row` on the Active Player, with a
     /// fresh Stream. Looks the Stream up first if it is missing or old.
+    /// Past the last row the Queue stops; it does not wrap to the top.
     fn play_queue(&mut self) -> Vec<Effect> {
-        if self.queue_row >= self.queue.len() {
-            self.queue_row = 0;
-        }
         let Some(QueueEntry { video, mode, resume }) = self.queue.get(self.queue_row).cloned() else {
             self.playing = Playing::Nothing;
             self.queue_waits_for = None;

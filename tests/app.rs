@@ -950,9 +950,19 @@ fn enter_on_a_queue_row_starts_the_queue_at_that_row() {
     assert_eq!(app.queue_playing_row(), Some(1));
     assert_eq!(
         no_saves(ended(&mut app, P1, "c3", Mode::Watch)),
-        vec![load(P1, "b2", "Rainy jazz cafe", Mode::Watch)],
-        "after the last row the Queue goes on from the top"
+        vec![],
+        "after the last row the Queue stops; it does not wrap to the top"
     );
+    assert_eq!(queue_ids(&app), vec!["b2"]);
+    assert_eq!(app.queue_playing_row(), None);
+}
+
+#[test]
+fn n_on_the_last_queue_row_stops_the_player() {
+    let mut app = queue_b2_c3_while_a1_plays();
+    press(&mut app, "5j");
+    key(&mut app, Key::Enter); // the Queue plays c3, its last row
+    assert_eq!(no_saves(press(&mut app, "n")), vec![Effect::Stop(P1)]);
     assert_eq!(queue_ids(&app), vec!["b2"]);
 }
 
