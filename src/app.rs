@@ -1200,19 +1200,30 @@ impl App {
     /// Play a Video right away. The Queue is left alone, and continues after
     /// this Video if it was playing. `scanned` tells whether the network was
     /// already scanned for the TV this play waits for.
+    ///
+    /// A Queue Video interrupted on another Player (`P`, `t`) stops there,
+    /// so the Queue plays in one place only; it resumes where it stopped.
     fn play_now(&mut self, p: &Pending, scanned: bool) -> Vec<Effect> {
         if p.target == Target::TvPlayer && self.tv_player().is_none() && self.saved_tv.is_none() {
             return self.find_tv(p.video.clone(), None);
         }
         let then_queue = self.queue_playing();
+        let queue_player = self.queue_playing_row().and(self.last_sent.as_ref()).map(|l| l.player);
         self.keep_resume_position();
-        let fx = self.send(&p.video, p.mode, p.target, None);
-        if !fx.is_empty() {
-            self.playing = Playing::RightAway { then_queue };
-            self.queue_waits_for = None;
+        let mut fx = self.send(&p.video, p.mode, p.target, None);
+        if fx.is_empty() {
+            return fx;
         }
-        if let Some(Effect::StartTvPlayer { player, .. }) = fx.first() {
-            self.tv_wait = Some(TvWait { video: p.video.clone(), player: Some(*player), scanned, prefer: None });
+        self.playing = Playing::RightAway { then_queue };
+        self.queue_waits_for = None;
+        if let Some(started) = fx.iter().find_map(|e| match e {
+            Effect::StartTvPlayer { player, .. } => Some(*player),
+            _ => None,
+        }) {
+            self.tv_wait = Some(TvWait { video: p.video.clone(), player: Some(started), scanned, prefer: None });
+        }
+        if let Some(old) = queue_player.filter(|old| Some(*old) != self.active) {
+            fx.insert(0, Effect::Stop(old));
         }
         fx
     }

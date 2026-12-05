@@ -1034,6 +1034,29 @@ fn a_failed_lookup_for_the_queue_stops_it_and_says_why() {
 }
 
 #[test]
+fn capital_p_during_the_queue_stops_its_video_and_the_queue_resumes_after() {
+    let mut app = all_resolved();
+    press(&mut app, "aja"); // the Queue: a1 (playing on Player 1), b2
+    app.update(Msg::PlayerStarted { player: P1, result: Ok(()) });
+    at(&mut app, P1, "a1", Mode::Watch, 61.5);
+    press(&mut app, "j");
+    assert_eq!(
+        no_saves(press(&mut app, "P")),
+        vec![Effect::Stop(P1), start(P2, "c3", "Synthwave for coding", Mode::Watch)],
+        "the Queue Video does not play on, unseen, in the old Player"
+    );
+    assert_eq!(app.queue()[0].resume, Some(61.5));
+    app.update(Msg::PlayerStarted { player: P2, result: Ok(()) });
+    assert_eq!(
+        no_saves(ended(&mut app, P2, "c3", Mode::Watch)),
+        vec![load_at(P2, "a1", "Lofi beats to study to", Mode::Watch, 61.5)],
+        "the Queue continues on the Active Player, where a1 stopped"
+    );
+    assert_eq!(no_saves(ended(&mut app, P2, "a1", Mode::Watch)), vec![load(P2, "b2", "Rainy jazz cafe", Mode::Watch)]);
+    assert_eq!(queue_ids(&app), vec!["b2"], "a1 played once");
+}
+
+#[test]
 fn a_queue_video_interrupted_by_enter_resumes_where_it_stopped() {
     let mut app = all_resolved();
     press(&mut app, "aja"); // the Queue: a1 (playing), b2
