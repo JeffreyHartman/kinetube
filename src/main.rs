@@ -393,8 +393,8 @@ async fn player_task(
 /// A Player command as the Log shows it. Polls are not shown.
 fn describe(e: &Effect) -> Option<String> {
     Some(match e {
-        Effect::Load { title, at: player::Placement::Now, .. } => format!("replace “{title}”"),
-        Effect::Load { title, .. } => format!("append “{title}”"),
+        Effect::Load { title, mode, at: player::Placement::Now, .. } => format!("replace {mode:?} “{title}”"),
+        Effect::Load { title, mode, .. } => format!("append {mode:?} “{title}”"),
         Effect::TogglePause(_) => "pause / resume".into(),
         Effect::Next(_) => "next".into(),
         Effect::Seek(_, s) => format!("seek {s:+.0}s"),

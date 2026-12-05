@@ -113,9 +113,12 @@ impl Ipc {
 
     pub async fn load(&self, stream: &str, title: &str, mode: Mode, at: Placement) -> Result<()> {
         let mut opts = json!({"force-media-title": title});
-        if mode == Mode::Listen {
-            opts["vid"] = json!("no");
-        }
+        // IINA keeps vid=no from a Listen for every later file, so Watch must
+        // turn video back on.
+        opts["vid"] = json!(match mode {
+            Mode::Listen => "no",
+            Mode::Watch => "auto",
+        });
         let flag = match at {
             Placement::Now => "replace",
             Placement::Queue => "append-play",
@@ -238,7 +241,8 @@ pub async fn launch(
                 .arg("--mpv-demuxer-max-bytes=150MiB")
                 .arg(format!("--mpv-force-media-title={title}"));
             if mode == Mode::Listen {
-                c.arg("--music-mode");
+                // A live stream has no audio-only Stream; music mode would show its video.
+                c.arg("--music-mode").arg("--mpv-vid=no");
             }
             c.arg(stream);
             c

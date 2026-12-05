@@ -52,6 +52,7 @@ fn fake_mpv(props: HashMap<&'static str, Value>) -> FakeMpv {
     FakeMpv { path, received, _dir: dir }
 }
 
+/// After a Listen, IINA keeps video off for later files, so Watch turns it on.
 #[tokio::test]
 async fn playing_now_replaces_the_current_video_and_unpauses() {
     let mpv = fake_mpv(HashMap::new());
@@ -64,7 +65,7 @@ async fn playing_now_replaces_the_current_video_and_unpauses() {
         got,
         vec![
             json!(["loadfile", "https://stream.test/96-1", "replace", -1,
-                   {"force-media-title": "Song A"}]),
+                   {"force-media-title": "Song A", "vid": "auto"}]),
             json!(["set_property", "pause", false]),
         ]
     );
