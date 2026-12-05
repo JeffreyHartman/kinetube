@@ -13,7 +13,11 @@ end sub
 sub onUrl()
     content = CreateObject("roSGNode", "ContentNode")
     content.url = m.top.url
-    content.streamFormat = "mp4"
+    if Instr(1, m.top.url, "hls_playlist") > 0 or Instr(1, m.top.url, ".m3u8") > 0 then
+        content.streamFormat = "hls"
+    else
+        content.streamFormat = "mp4"
+    end if
     m.video.content = content
     m.video.control = "play"
 end sub
