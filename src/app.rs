@@ -298,6 +298,30 @@ struct Loaded {
     video: Video,
     mode: Mode,
     stream: String,
+    /// Where it was sent to start, in seconds.
+    start: Option<f64>,
+}
+
+impl PlayerSlot {
+    /// Now Playing, if it is about the Stream kinetube last sent here.
+    fn loaded_status(&self) -> Option<&Status> {
+        let loaded = self.loaded.as_ref()?;
+        self.status.as_ref().filter(|s| s.stream.as_ref() == Some(&loaded.stream))
+    }
+
+    /// The best known position of the loaded Video: the last poll of its
+    /// Stream, or where it was sent to start when no poll has seen it yet.
+    fn position(&self) -> Option<f64> {
+        match self.loaded_status() {
+            Some(s) => s.position,
+            None => self.loaded.as_ref()?.start,
+        }
+    }
+
+    /// The loaded Video reached its end.
+    fn loaded_ended(&self) -> bool {
+        self.loaded_status().is_some_and(|s| s.ended)
+    }
 }
 
 /// The Player and Stream of the Video whose end moves the Queue on.
@@ -1211,7 +1235,7 @@ impl App {
             }
         };
         if let Some(slot) = self.players.iter_mut().find(|p| Some(p.id) == self.active) {
-            slot.loaded = Some(Loaded { video: video.clone(), mode, stream: stream.clone() });
+            slot.loaded = Some(Loaded { video: video.clone(), mode, stream: stream.clone(), start });
         }
         self.last_sent = self.active.map(|player| SentStream { player, stream });
         fx
@@ -1243,12 +1267,11 @@ impl App {
     /// with their next Video.
     fn restart_in_quality(&mut self) -> Vec<Effect> {
         let Some(slot) = self.players.iter().find(|p| Some(p.id) == self.active) else { return vec![] };
-        let Some(Loaded { video, mode: Mode::Watch, stream: old }) = slot.loaded.clone() else { return vec![] };
-        let status = slot.status.as_ref().filter(|s| s.stream.as_ref() == Some(&old));
-        if status.is_some_and(|s| s.ended) {
+        let Some(Loaded { video, mode: Mode::Watch, stream: old, .. }) = slot.loaded.clone() else { return vec![] };
+        if slot.loaded_ended() {
             return vec![];
         }
-        let position = status.and_then(|s| s.position);
+        let position = slot.position();
         let Some(stream) = self.fresh(&video.id).and_then(|r| r.stream(Mode::Watch, self.quality)) else {
             self.message = Some(format!("Quality: {} from the next Video", self.quality.name()));
             return vec![];
@@ -1262,7 +1285,7 @@ impl App {
         }
         let title = video.title.clone();
         if let Some(slot) = self.players.iter_mut().find(|p| p.id == player) {
-            slot.loaded = Some(Loaded { video, mode: Mode::Watch, stream: stream.clone() });
+            slot.loaded = Some(Loaded { video, mode: Mode::Watch, stream: stream.clone(), start: position });
         }
         vec![Effect::Load { player, stream, title, mode: Mode::Watch, start: position }]
     }

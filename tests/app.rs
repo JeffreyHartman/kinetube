@@ -1386,6 +1386,35 @@ fn picking_a_quality_saves_it_and_restarts_the_active_video_where_it_is() {
 }
 
 #[test]
+fn a_second_quality_change_before_the_next_poll_keeps_the_position() {
+    let mut app = playing_a1();
+    at(&mut app, P1, "a1", Mode::Watch, 42.0);
+    pick_720(&mut app);
+    press(&mut app, "Qk"); // back to 1080p before any poll of the 720p Stream
+    assert_eq!(
+        key(&mut app, Key::Enter),
+        vec![Effect::SaveQuality(Quality::P1080), load_at(P1, "a1", "Lofi beats to study to", Mode::Watch, 42.0)]
+    );
+}
+
+#[test]
+fn a_quality_change_right_after_a_resume_starts_at_the_resume_position() {
+    let mut app = all_resolved();
+    press(&mut app, "aja"); // the Queue: a1 (playing), b2
+    app.update(Msg::PlayerStarted { player: P1, result: Ok(()) });
+    at(&mut app, P1, "a1", Mode::Watch, 61.5);
+    press(&mut app, "5j");
+    key(&mut app, Key::Enter); // b2
+    at(&mut app, P1, "b2", Mode::Watch, 10.0);
+    press(&mut app, "k");
+    key(&mut app, Key::Enter); // a1 again, at 61.5; no poll of it yet
+    assert_eq!(
+        pick_720(&mut app),
+        vec![Effect::SaveQuality(Quality::P720), load_720_at(P1, "a1", "Lofi beats to study to", Some(61.5))]
+    );
+}
+
+#[test]
 fn picking_a_quality_with_nothing_playing_only_saves_it() {
     let mut app = home_loaded();
     assert_eq!(pick_720(&mut app), vec![Effect::SaveQuality(Quality::P720)]);
