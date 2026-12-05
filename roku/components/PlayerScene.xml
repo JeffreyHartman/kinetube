@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="utf-8" ?>
+<component name="PlayerScene" extends="Scene">
+  <interface>
+    <field id="url" type="string" onChange="onUrl" />
+  </interface>
+  <script type="text/brightscript"><![CDATA[
+sub init()
+    m.video = m.top.findNode("video")
+    m.video.observeField("state", "onState")
+    m.video.setFocus(true)
+end sub
+
+sub onUrl()
+    content = CreateObject("roSGNode", "ContentNode")
+    content.url = m.top.url
+    content.streamFormat = "mp4"
+    m.video.content = content
+    m.video.control = "play"
+end sub
+
+sub onState()
+    print "kinetube video state: "; m.video.state; " "; m.video.errorMsg
+end sub
+]]></script>
+  <children>
+    <Video id="video" width="1920" height="1080" />
+  </children>
+</component>
