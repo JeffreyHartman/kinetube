@@ -111,6 +111,9 @@ pub enum Effect {
     Stop(PlayerId),
     Seek(PlayerId, f64),
     PollStatus(PlayerId),
+    /// kinetube is done with this Player: the runtime lets go of it, and its
+    /// task ends after the commands already sent to it.
+    ForgetPlayer(PlayerId),
     OpenUrl(String),
     CopyText(String),
     /// Remember the Look for the next run.
@@ -676,8 +679,9 @@ impl App {
             Msg::PlayerStarted { player, result } => {
                 if let Err(e) = result {
                     self.message = Some(format!("Player failed to start: {e}"));
-                    self.forget_player(player);
-                    return self.tv_player_failed(player);
+                    let mut fx = self.forget_player(player);
+                    fx.extend(self.tv_player_failed(player));
+                    return fx;
                 }
                 self.tv_wait.take_if(|w| w.player == Some(player));
                 vec![]
@@ -698,10 +702,7 @@ impl App {
                     }
                     if ended { self.video_ended() } else { vec![] }
                 }
-                Err(_) => {
-                    self.forget_player(player);
-                    vec![]
-                }
+                Err(_) => self.forget_player(player),
             },
             Msg::Log { text, kind } => {
                 self.write_log(kind, text);
@@ -1617,7 +1618,7 @@ impl App {
         let slot = self.players.iter().find(|p| p.id == old).expect("tv_player is a slot");
         let loaded = slot.loaded.clone();
         let status = slot.status.clone().filter(|s| s.stream.as_ref() == loaded.as_ref().map(|l| &l.stream));
-        fx.push(Effect::Stop(old));
+        fx.extend([Effect::Stop(old), Effect::ForgetPlayer(old)]);
         self.players.retain(|p| p.id != old);
         self.tv_wait = None;
         let Some(Loaded { video, .. }) = loaded.filter(|_| !status.as_ref().is_some_and(|s| s.ended)) else {
@@ -1658,8 +1659,8 @@ impl App {
     }
 
     /// A closed Player takes nothing with it: the Queue stays, and the next
-    /// start of the Queue plays its top entry.
-    fn forget_player(&mut self, player: PlayerId) {
+    /// start of the Queue plays its top entry. The runtime lets go of it too.
+    fn forget_player(&mut self, player: PlayerId) -> Vec<Effect> {
         if self.last_sent.as_ref().is_some_and(|l| l.player == player) {
             self.keep_resume_position();
         }
@@ -1671,5 +1672,6 @@ impl App {
             self.last_sent = None;
             self.playing = Playing::Nothing;
         }
+        vec![Effect::ForgetPlayer(player)]
     }
 }

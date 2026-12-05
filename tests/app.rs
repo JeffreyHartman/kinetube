@@ -568,7 +568,11 @@ fn a_closed_player_is_forgotten_and_the_next_one_takes_over() {
     resolve_ok(&mut app, "b2");
     press(&mut app, "P");
     app.update(Msg::PlayerStarted { player: P2, result: Ok(()) });
-    app.update(Msg::PlayerStatus { player: P2, result: Err("closed".into()) });
+    assert_eq!(
+        app.update(Msg::PlayerStatus { player: P2, result: Err("closed".into()) }),
+        vec![Effect::ForgetPlayer(P2)],
+        "the runtime lets go of the closed Player's task"
+    );
     assert_eq!(app.active_player(), Some(P1));
     app.update(Msg::PlayerStatus { player: P1, result: Err("closed".into()) });
     assert_eq!(app.active_player(), None);
@@ -1673,13 +1677,13 @@ fn a_saved_tv_that_does_not_answer_is_scanned_for_once() {
     let mut app = with_tv();
     press(&mut app, "t");
     let fx = app.update(Msg::PlayerStarted { player: P1, result: Err("the TV did not answer".into()) });
-    assert_eq!(fx, vec![Effect::FindTvs]);
+    assert_eq!(fx, vec![Effect::ForgetPlayer(P1), Effect::FindTvs]);
     assert_eq!(app.active_player(), None);
     let moved = Tv { address: "192.168.1.99:8060".into(), ..living_room() };
     let fx = app.update(Msg::TvsFound(vec![found(moved.clone(), "Living Room", true)]));
     let start = Effect::StartTvPlayer { player: P2, tv: moved.clone(), stream: stream("a1", Mode::Watch), title: "Lofi beats to study to".into(), start: None };
     assert_eq!(fx, vec![Effect::SaveTv(moved), start]);
-    assert_eq!(app.update(Msg::PlayerStarted { player: P2, result: Err("the TV did not answer".into()) }), vec![], "no second scan");
+    assert_eq!(app.update(Msg::PlayerStarted { player: P2, result: Err("the TV did not answer".into()) }), vec![Effect::ForgetPlayer(P2)], "no second scan");
 }
 
 // ---- switching between TVs ----------------------------------------------------
@@ -1757,7 +1761,7 @@ fn picking_another_tv_saves_it_and_continues_the_video_there() {
         title: "Lofi beats to study to".into(),
         start: Some(83.0),
     };
-    assert_eq!(key(&mut app, Key::Enter), vec![Effect::SaveTv(bedroom()), Effect::Stop(P1), start]);
+    assert_eq!(key(&mut app, Key::Enter), vec![Effect::SaveTv(bedroom()), Effect::Stop(P1), Effect::ForgetPlayer(P1), start]);
     assert_eq!(app.input_mode(), InputMode::Normal);
     assert_eq!(app.saved_tv(), Some(&bedroom()));
     assert_eq!(app.active_player(), Some(P2));

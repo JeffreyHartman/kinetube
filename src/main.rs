@@ -324,7 +324,12 @@ impl Runtime {
                     let _ = tx.send(Msg::TvsFound(found));
                 });
             }
-            Effect::SaveTv(tv) => save_state("tv", "the TV", &saved::tv_text(&tv)),
+            Effect::ForgetPlayer(player) => {
+                // Dropping the sender ends the task once it has run the
+                // commands already queued, such as a Stop.
+                self.players.remove(&player);
+            }
+            Effect::SaveTv(tv) =>save_state("tv", "the TV", &saved::tv_text(&tv)),
             Effect::OpenUrl(url) => {
                 let opener = if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
                 let _ = std::process::Command::new(opener)
