@@ -10,6 +10,10 @@ sub init()
     m.top.backgroundUri = ""
     m.video = m.top.findNode("video")
     m.video.observeField("state", "onState")
+    m.video.observeField("position", "onPosition")
+    m.stall = m.top.findNode("stall")
+    m.stall.observeField("fire", "onStall")
+    m.played = false
     m.video.setFocus(true)
 end sub
 
@@ -26,6 +30,10 @@ sub onCommand()
             content.streamFormat = "mp4"
         end if
         if c.start <> invalid and Val(c.start) > 0 then content.PlayStart = Val(c.start)
+        ' Until the new Video plays, position and duration may still be the
+        ' last Video's, so they say nothing about a stall.
+        m.played = false
+        m.stall.control = "stop"
         m.video.content = content
         m.video.control = "play"
     else if c.cmd = "pause" then
@@ -43,6 +51,35 @@ end sub
 
 sub onState()
     print "kinetube video state: "; m.video.state; " "; m.video.errorMsg
+    if m.video.state = "playing" then m.played = true
+    if m.video.state = "buffering" then
+        checkStall()
+    else if m.video.state <> "playing" then
+        m.stall.control = "stop"
+    end if
+end sub
+
+sub onPosition()
+    if m.video.state = "playing" then checkStall()
+end sub
+
+' At the end of a YouTube HLS Stream the Video never reaches "finished".
+' Its position stops a tenth of a second short of the length, its state
+' stays "playing" or turns "buffering", and ECP reports "buffer" with a
+' spinner on screen. A position within 1 s of the length that the stall
+' timer outlasts is that stall: stop the Video there. kinetube reads the
+' stall, or the stop after a position close to the length, as the end.
+sub checkStall()
+    d = m.video.duration
+    if m.played and d > 0 and m.video.position >= d - 1 then
+        m.stall.control = "stop"
+        m.stall.control = "start"
+    end if
+end sub
+
+sub onStall()
+    print "kinetube: stalled at the end, stopping"
+    m.video.control = "stop"
 end sub
 
 ' The remote's play/pause, forward and back buttons go to the Video node.
@@ -53,5 +90,6 @@ end function
 ]]></script>
   <children>
     <Video id="video" width="1920" height="1080" enableUI="true" />
+    <Timer id="stall" duration="2" repeat="false" />
   </children>
 </component>

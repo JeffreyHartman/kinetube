@@ -277,3 +277,58 @@ fn the_apps_query_tells_whether_the_kinetube_app_is_installed() {
     assert!(!kinetube::tv::has_kinetube_app("<apps>\n\t<app id=\"dev\" type=\"appl\" version=\"1.0.0\">Some other test app</app>\n</apps>\n"));
     assert!(!kinetube::tv::has_kinetube_app("ECP command not allowed in Limited mode."));
 }
+
+/// A `query/media-player` reply captured from the real TV at the end of a
+/// YouTube HLS Stream: the TV never says `finished`. It stays in `buffer`
+/// (a spinner on screen) a tenth of a second short of the length.
+const STALLED_END: &str = include_str!("fixtures/roku_media_player_stalled_end.xml");
+
+#[test]
+fn a_video_that_stalls_at_its_end_has_ended() {
+    let roku = FakeRoku::start();
+    let mut tv = TvPlayer::connect(&roku.tv()).unwrap();
+    tv.load(&play(None)).unwrap();
+    roku.reply("/query/media-player", &PLAYING_HLS.replace("<duration>3673768", "<duration>160891"));
+    assert!(!tv.status().unwrap().ended);
+    roku.reply("/query/media-player", STALLED_END);
+    assert!(tv.status().unwrap().ended);
+}
+
+#[test]
+fn a_buffer_far_from_the_end_has_not_ended() {
+    let roku = FakeRoku::start();
+    let mut tv = TvPlayer::connect(&roku.tv()).unwrap();
+    tv.load(&play(None)).unwrap();
+    roku.reply("/query/media-player", PLAYING_HLS);
+    tv.status().unwrap();
+    roku.reply("/query/media-player", &STALLED_END.replace("<duration>160891", "<duration>3673768"));
+    assert!(!tv.status().unwrap().ended);
+}
+
+#[test]
+fn the_last_videos_stall_right_after_a_load_is_not_the_new_videos_end() {
+    let roku = FakeRoku::start();
+    let mut tv = TvPlayer::connect(&roku.tv()).unwrap();
+    tv.load(&play(None)).unwrap();
+    roku.reply("/query/media-player", STALLED_END);
+    assert!(!tv.status().unwrap().ended, "the new Stream has not played yet");
+    roku.reply("/query/media-player", &STALLED_END.replace("<duration>160891", "<duration>288136"));
+    assert!(!tv.status().unwrap().ended);
+}
+
+#[test]
+fn a_video_the_app_stopped_close_to_its_end_has_ended() {
+    let roku = FakeRoku::start();
+    let mut tv = TvPlayer::connect(&roku.tv()).unwrap();
+    tv.load(&play(None)).unwrap();
+    // What the real TV reports once the app stopped a stall at the end.
+    let stopped = "<player error=\"false\" state=\"close\"/>";
+    roku.reply("/query/media-player", PLAYING_HLS);
+    tv.status().unwrap();
+    roku.reply("/query/media-player", stopped);
+    assert!(!tv.status().unwrap().ended, "stopped far from the end");
+    roku.reply("/query/media-player", &PLAYING_HLS.replace("<position>93094 ms", "<position>3672000 ms"));
+    assert!(!tv.status().unwrap().ended, "the last seconds still play");
+    roku.reply("/query/media-player", stopped);
+    assert!(tv.status().unwrap().ended, "the app stopped its stall at the end");
+}

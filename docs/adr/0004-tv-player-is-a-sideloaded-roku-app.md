@@ -37,6 +37,7 @@ So the app marks each Player slot as a TV Player or not, and has `Effect::StartT
 ## Consequences
 
 - When `kine` quits or the Mac sleeps, the TV finishes the current Video and plays nothing after it.
+- At the end of YouTube's HLS, the Roku never reports `finished`. It stays in `buffer` about 0.1 s short of the length, with a spinner on screen. The Video node itself may still say `playing`. The app stops the Video when its position stays within 1 s of the length for 2 s, and the TV then reports `close`. `tv.rs` reads that stall, or a stop right after a poll close to the length, as the end of the Video.
 - Developer mode allows one sideloaded app per Roku, installed by hand through the TV's web page. A Roku without developer mode cannot be a TV Player.
 - ECP must be set to Enabled on the Roku, not Limited.
 - Quality tops out at 1080p, the tallest combined HLS Stream YouTube serves.

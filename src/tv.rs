@@ -15,6 +15,13 @@ const LAUNCH_TIMEOUT: Duration = Duration::from_secs(20);
 /// when an app opens, so asking again is the only way to know; at most
 /// `LAUNCH_TIMEOUT / LAUNCH_POLL` (about 67) questions per start.
 const LAUNCH_POLL: Duration = Duration::from_millis(300);
+/// At the end of a YouTube HLS Stream the TV never says `finished`: it
+/// stalls in `buffer` about 0.1 s short of the length. A stall this close
+/// to the length is the end.
+const STALL_AT_END: f64 = 1.0;
+/// The kinetube app stops a Video that stalled at its end. The last poll
+/// before that stop saw it play at most this far from its length.
+const STOPPED_AT_END: f64 = 3.0;
 
 /// One Roku's ECP server.
 #[derive(Debug, Clone)]
@@ -109,6 +116,12 @@ pub struct TvPlayer {
     /// That Stream played to its end. Stays set until the next load, since
     /// the TV may report a closed player, not an ended one, afterwards.
     ended: bool,
+    /// The TV played that Stream. Until then its replies may still be about
+    /// the Video before, such as that Video's stall at its end.
+    played: bool,
+    /// The last poll saw that Stream play or buffer within `STOPPED_AT_END`
+    /// of its length.
+    near_end: bool,
 }
 
 impl TvPlayer {
@@ -121,7 +134,7 @@ impl TvPlayer {
         if serial != tv.serial {
             bail!("another device answers at {} (serial {serial})", tv.address);
         }
-        Ok(TvPlayer { ecp, stream: None, title: None, ended: false })
+        Ok(TvPlayer { ecp, stream: None, title: None, ended: false, played: false, near_end: false })
     }
 
     /// Turn the TV on and open the kinetube app playing `stream`, `start`
@@ -156,11 +169,15 @@ impl TvPlayer {
         self.stream = Some(play.stream.clone());
         self.title = Some(play.title.clone());
         self.ended = false;
+        self.played = false;
+        self.near_end = false;
     }
 
     /// Now Playing as the TV reports it; the remote's own buttons show up
-    /// here. The Video ended when the TV says it finished, or when it plays
-    /// (not paused, not live) at a position that reached its length.
+    /// here. The Video ended when, after it played, the TV says it finished;
+    /// or it plays (not paused, not live) at a position that reached its
+    /// length; or it stalls at its end; or it stopped right after a poll saw
+    /// it close to its end (the app stops a stall at the end).
     pub fn status(&mut self) -> Result<Status> {
         let known = Status { title: self.title.clone(), stream: self.stream.clone(), ..Default::default() };
         if !self.app_open()? {
@@ -173,10 +190,22 @@ impl TvPlayer {
         // A pause on the last frame (the remote) is no end, and a live
         // stream's length grows as it plays, so neither ends by position.
         let live = tag_text(&xml, "is_live") == Some("true");
-        let at_end = matches!((position, duration), (Some(p), Some(d)) if p >= d) && state == "play" && !live;
-        if self.stream.is_some() && (state == "finished" || at_end) {
+        let left = match (position, duration) {
+            (Some(p), Some(d)) if !live => Some(d - p),
+            _ => None,
+        };
+        let at_end = match state {
+            "finished" => true,
+            "play" => left.is_some_and(|l| l <= 0.0),
+            "buffer" => left.is_some_and(|l| l <= STALL_AT_END),
+            "pause" => false,
+            _ => self.near_end,
+        };
+        self.played |= state == "play";
+        if self.stream.is_some() && self.played && at_end {
             self.ended = true;
         }
+        self.near_end = matches!(state, "play" | "buffer") && left.is_some_and(|l| l <= STOPPED_AT_END);
         Ok(Status { position, duration, paused: state == "pause", ended: self.ended, ..known })
     }
 
