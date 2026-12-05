@@ -11,6 +11,10 @@ use std::time::Duration;
 const IO_TIMEOUT: Duration = Duration::from_secs(3);
 /// How long a TV gets to wake up and open the kinetube app.
 const LAUNCH_TIMEOUT: Duration = Duration::from_secs(20);
+/// How often `start` asks whether the app is open yet. ECP sends no event
+/// when an app opens, so asking again is the only way to know; at most
+/// `LAUNCH_TIMEOUT / LAUNCH_POLL` (about 67) questions per start.
+const LAUNCH_POLL: Duration = Duration::from_millis(300);
 
 /// One Roku's ECP server.
 #[derive(Debug, Clone)]
@@ -126,7 +130,7 @@ impl TvPlayer {
             if std::time::Instant::now() >= deadline {
                 bail!("the kinetube app did not open within {}s", LAUNCH_TIMEOUT.as_secs());
             }
-            std::thread::sleep(Duration::from_millis(300));
+            std::thread::sleep(LAUNCH_POLL);
         }
         Ok(())
     }

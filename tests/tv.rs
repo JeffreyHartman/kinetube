@@ -25,12 +25,16 @@ const HOME_ACTIVE: &str = r#"<?xml version="1.0" encoding="UTF-8" ?>
 </active-app>
 "#;
 
+/// Replies that change when a command arrives: POST path → (GET path, new reply).
+type Reactions = Arc<Mutex<HashMap<String, (String, String)>>>;
+
 /// A stand-in for a Roku's ECP server. Records each request as
 /// "METHOD /path?query" and answers GETs from `replies` by path.
 struct FakeRoku {
     address: String,
     requests: Arc<Mutex<Vec<String>>>,
     replies: Arc<Mutex<HashMap<String, String>>>,
+    reactions: Reactions,
 }
 
 impl FakeRoku {
@@ -39,7 +43,8 @@ impl FakeRoku {
         let address = listener.local_addr().unwrap().to_string();
         let requests: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
         let replies: Arc<Mutex<HashMap<String, String>>> = Arc::new(Mutex::new(HashMap::new()));
-        let (rec, rep) = (requests.clone(), replies.clone());
+        let reactions: Reactions = Arc::new(Mutex::new(HashMap::new()));
+        let (rec, rep, react) = (requests.clone(), replies.clone(), reactions.clone());
         std::thread::spawn(move || {
             for conn in listener.incoming() {
                 let Ok(mut conn) = conn else { return };
@@ -58,6 +63,11 @@ impl FakeRoku {
                 let (method, target) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""));
                 rec.lock().unwrap().push(format!("{method} {target}"));
                 let path = target.split('?').next().unwrap();
+                if method == "POST" {
+                    if let Some((get, body)) = react.lock().unwrap().get(path).cloned() {
+                        rep.lock().unwrap().insert(get, body);
+                    }
+                }
                 let body = rep.lock().unwrap().get(path).cloned().unwrap_or_default();
                 let _ = write!(
                     conn,
@@ -66,7 +76,7 @@ impl FakeRoku {
                 );
             }
         });
-        let roku = FakeRoku { address, requests, replies };
+        let roku = FakeRoku { address, requests, replies, reactions };
         roku.reply("/query/device-info", &device_info(SERIAL));
         roku.reply("/query/active-app", DEV_ACTIVE);
         roku
@@ -74,6 +84,11 @@ impl FakeRoku {
 
     fn reply(&self, path: &str, body: &str) {
         self.replies.lock().unwrap().insert(path.into(), body.into());
+    }
+
+    /// Once a POST to `command` arrives, GETs of `path` get `body`.
+    fn on_command(&self, command: &str, path: &str, body: &str) {
+        self.reactions.lock().unwrap().insert(command.into(), (path.into(), body.into()));
     }
 
     fn tv(&self) -> Tv {
@@ -200,14 +215,7 @@ fn a_load_after_the_app_exited_starts_it_again() {
     let mut tv = TvPlayer::connect(&roku.tv()).unwrap();
     roku.reply("/query/active-app", HOME_ACTIVE);
     // The fake TV opens the app once it is launched.
-    let (replies, requests) = (roku.replies.clone(), roku.requests.clone());
-    std::thread::spawn(move || loop {
-        if requests.lock().unwrap().iter().any(|r| r.starts_with("POST /launch/dev")) {
-            replies.lock().unwrap().insert("/query/active-app".into(), DEV_ACTIVE.into());
-            return;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(20));
-    });
+    roku.on_command("/launch/dev", "/query/active-app", DEV_ACTIVE);
     tv.load(STREAM, "Lofi", Some(5.0)).unwrap();
     assert_eq!(
         roku.commands(),
