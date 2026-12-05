@@ -1,12 +1,12 @@
 <?xml version="1.0" encoding="UTF-8" ?>
-<player error="false" state="play">
-	<plugin bandwidth="63412345 bps" id="dev" name="kinetube"/>
-	<format audio="aac_adts" captions="none" container="hls" drm="none" video="mpeg4_10b" video_res="1280x720"/>
-	<buffering current="1000" max="1000" target="0"/>
-	<new_stream speed="128000 bps"/>
-	<position>83456 ms</position>
-	<duration>3725000 ms</duration>
-	<is_live>false</is_live>
-	<runtime>3725000 ms</runtime>
-	<stream_segment bitrate="128000" media_sequence="17" segment_type="mux" time="80080" width="0"/>
+<player state="play" error="false">
+	<plugin id="dev" name="kinetube" bandwidth="28089568 bps" />
+	<format audio="aac_adts" video="mpeg4_10b" captions="none" drm="none" container="hls" />
+	<buffering target="0" max="1000" current="1000" />
+	<new_stream speed="128000 bps" />
+	<position>93094 ms</position>
+	<duration>3673768 ms</duration>
+	<is_live blocked="false">false</is_live>
+	<status_message />
+	<stream_segment media_sequence="18" time="90708" bitrate="128000" segment_type="mux" width="0" height="0" />
 </player>

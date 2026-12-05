@@ -129,11 +129,10 @@ fn start_turns_the_tv_on_then_launches_the_app_at_the_position() {
     );
 }
 
-/// A `query/media-player` reply while the kinetube app plays YouTube's
-/// combined 720p HLS Stream (format 95), built from what the real TV
-/// reported on issue #3: a one-quality playlist shows `bitrate="128000"` and
-/// `width="0"`, though the picture is fine. Replace it with a captured
-/// reply when `cargo run --example tv` next runs on the TV.
+/// A `query/media-player` reply captured from the real TV (TCL 50S425,
+/// Roku OS 16.0.4) while the kinetube app played YouTube's combined 720p HLS
+/// Stream. A one-quality playlist shows `bitrate="128000"` and `width="0"`,
+/// though the picture is fine.
 const PLAYING_HLS: &str = include_str!("fixtures/roku_media_player_hls.xml");
 
 fn paused(xml: &str) -> String {
@@ -188,8 +187,8 @@ fn now_playing_comes_from_the_media_player_query() {
         tv.status().unwrap(),
         Status {
             title: Some("Lofi".into()),
-            position: Some(83.456),
-            duration: Some(3725.0),
+            position: Some(93.094),
+            duration: Some(3673.768),
             paused: false,
             stream: Some(STREAM.into()),
             ended: false,
@@ -235,9 +234,9 @@ fn the_end_of_a_video_is_read_from_the_tv() {
     tv.load(&play(None)).unwrap();
     roku.reply("/query/media-player", PLAYING_HLS);
     assert!(!tv.status().unwrap().ended);
-    roku.reply("/query/media-player", &PLAYING_HLS.replace("<position>83456 ms", "<position>3724600 ms"));
+    roku.reply("/query/media-player", &PLAYING_HLS.replace("<position>93094 ms", "<position>3673368 ms"));
     assert!(!tv.status().unwrap().ended, "the last second still plays");
-    roku.reply("/query/media-player", &PLAYING_HLS.replace("<position>83456 ms", "<position>3725000 ms"));
+    roku.reply("/query/media-player", &PLAYING_HLS.replace("<position>93094 ms", "<position>3673768 ms"));
     assert!(tv.status().unwrap().ended, "the position reached the length");
     roku.reply("/query/media-player", "<player error=\"false\" state=\"close\"/>");
     assert!(tv.status().unwrap().ended, "an ended Video stays ended until the next load");
@@ -253,10 +252,10 @@ fn a_paused_or_live_video_at_its_length_has_not_ended() {
     let roku = FakeRoku::start();
     let mut tv = TvPlayer::connect(&roku.tv()).unwrap();
     tv.load(&play(None)).unwrap();
-    let at_length = PLAYING_HLS.replace("<position>83456 ms", "<position>3725000 ms");
+    let at_length = PLAYING_HLS.replace("<position>93094 ms", "<position>3673768 ms");
     roku.reply("/query/media-player", &paused(&at_length));
     assert!(!tv.status().unwrap().ended, "paused on the last frame by the remote");
-    roku.reply("/query/media-player", &at_length.replace("<is_live>false", "<is_live>true"));
+    roku.reply("/query/media-player", &at_length.replace(">false</is_live>", ">true</is_live>"));
     assert!(!tv.status().unwrap().ended, "a live stream's length keeps growing");
     roku.reply("/query/media-player", &at_length);
     assert!(tv.status().unwrap().ended);
