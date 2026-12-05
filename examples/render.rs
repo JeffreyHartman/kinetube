@@ -75,6 +75,9 @@ fn main() {
     app.update(Msg::Key(Key::Char('j')));
     app.update(Msg::Key(Key::Enter));
     show("queue tab, row 2 finding its stream", &app);
+    app.update(Msg::Key(Key::Char('C')));
+    show("queue tab, asking before it clears", &app);
+    app.update(Msg::Key(Key::Esc));
 
     app.update(Msg::Key(Key::Char('?')));
     show("help", &app);

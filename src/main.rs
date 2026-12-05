@@ -13,8 +13,9 @@ use std::sync::Arc;
 use std::task::Poll;
 use std::time::Duration;
 use tokio::sync::{Semaphore, mpsc};
-use kinetube::app::{App, Effect, Key, LogKind, Msg, PlayerId, TICK_MS};
+use kinetube::app::{App, Effect, Key, LogKind, Msg, PlayerId, QueueEntry, Saved, TICK_MS};
 use kinetube::look::Look;
+use kinetube::saved;
 use kinetube::domain::Mode;
 use kinetube::player::{self, Backend, Ipc};
 use kinetube::ui::{self, View};
@@ -80,7 +81,7 @@ async fn run(
     let cell_aspect = font.height as f32 / font.width.max(1) as f32;
     let mut view = View { thumbs: HashMap::new(), frame: 0, cell_aspect };
 
-    let (mut app, effects) = App::with_look(load_look());
+    let (mut app, effects) = App::with_saved(Saved { look: load_look(), queue: load_queue() });
     let player_name = match *rt.backend {
         Backend::Iina(_) => "IINA",
         Backend::Mpv => "mpv",
@@ -232,8 +233,10 @@ impl Runtime {
     }
 
     fn perform(&mut self, effect: Effect) {
-        if !matches!(effect, Effect::PollStatus(_) | Effect::FetchThumbnail(_) | Effect::FetchDetails(_)) {
-            log(&format!("effect {effect:?}"));
+        match &effect {
+            Effect::PollStatus(_) | Effect::FetchThumbnail(_) | Effect::FetchDetails(_) => {}
+            Effect::SaveQueue(q) => log(&format!("effect SaveQueue ({} entries)", q.len())),
+            _ => log(&format!("effect {effect:?}")),
         }
         let tx = self.tx.clone();
         match effect {
@@ -306,6 +309,7 @@ impl Runtime {
             }
             Effect::CopyText(text) => copy_to_clipboard(&text),
             Effect::SaveLook(look) => save_look(&look),
+            Effect::SaveQueue(queue) => save_state("queue", "the Queue", &saved::queue_text(&queue)),
             other => {
                 let player = match &other {
                     Effect::Load { player, .. }
@@ -411,25 +415,42 @@ fn report(tx: &mpsc::UnboundedSender<Msg>, kind: LogKind, text: String) {
     let _ = tx.send(Msg::Log { text, kind });
 }
 
-/// ~/.local/state/kinetube/look: the Look from the last run. Not a
-/// setting; kinetube rewrites it whenever T or L is pressed.
-fn look_path() -> PathBuf {
+/// ~/.local/state/kinetube/<name> (or $XDG_STATE_HOME/kinetube/<name>):
+/// state from the last run, such as `look` and `queue`. Not settings;
+/// kinetube rewrites these files itself.
+fn state_path(name: &str) -> PathBuf {
     let base = std::env::var("XDG_STATE_HOME")
         .map(PathBuf::from)
         .unwrap_or_else(|_| PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".local/state"));
-    base.join("kinetube").join("look")
+    base.join("kinetube").join(name)
+}
+
+/// The text of a state file, or empty when it is missing or unreadable.
+fn read_state(name: &str) -> String {
+    std::fs::read_to_string(state_path(name)).unwrap_or_default()
+}
+
+/// Write a state file whole: to a temporary file first, then renamed over
+/// the old one, so quitting mid-write never leaves half a file.
+fn save_state(name: &str, what: &str, text: &str) {
+    let path = state_path(name);
+    let tmp = path.with_extension("tmp");
+    let _ = std::fs::create_dir_all(path.parent().unwrap());
+    if let Err(e) = std::fs::write(&tmp, text).and_then(|_| std::fs::rename(&tmp, &path)) {
+        log(&format!("saving {what} to {}: {e}", path.display()));
+    }
 }
 
 fn load_look() -> Look {
-    std::fs::read_to_string(look_path()).map(|t| Look::parse(&t)).unwrap_or_default()
+    Look::parse(&read_state("look"))
 }
 
 fn save_look(look: &Look) {
-    let path = look_path();
-    let _ = std::fs::create_dir_all(path.parent().unwrap());
-    if let Err(e) = std::fs::write(&path, look.to_text()) {
-        log(&format!("saving the Look to {}: {e}", path.display()));
-    }
+    save_state("look", "the Look", &look.to_text());
+}
+
+fn load_queue() -> Vec<QueueEntry> {
+    saved::parse_queue(&read_state("queue"))
 }
 
 fn log_path() -> PathBuf {
