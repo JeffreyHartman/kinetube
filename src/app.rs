@@ -250,6 +250,29 @@ impl List {
     }
 }
 
+/// What a key did in a picker (the Quality picker, the TV list).
+enum PickerKey {
+    /// `j`/`k` or an arrow moved the cursor, or the key does nothing here.
+    Other,
+    /// Esc.
+    Close,
+    /// Enter.
+    Pick,
+}
+
+/// Handle a picker key: `j`/`k` and the arrows move `cursor` within
+/// `rows` rows; Esc and Enter are left to the picker.
+fn picker_key(cursor: &mut usize, rows: usize, key: Key) -> PickerKey {
+    match key {
+        Key::Char('j') | Key::Down => *cursor = (*cursor + 1).min(rows.saturating_sub(1)),
+        Key::Char('k') | Key::Up => *cursor = cursor.saturating_sub(1),
+        Key::Esc => return PickerKey::Close,
+        Key::Enter => return PickerKey::Pick,
+        _ => {}
+    }
+    PickerKey::Other
+}
+
 /// Where a requested play goes once its Stream is known.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Target {
@@ -1284,12 +1307,9 @@ impl App {
     // ---- Quality ------------------------------------------------------------
 
     fn on_quality_key(&mut self, key: Key) -> Vec<Effect> {
-        let last = Quality::ALL.len() - 1;
-        match key {
-            Key::Char('j') | Key::Down => self.quality_cursor = (self.quality_cursor + 1).min(last),
-            Key::Char('k') | Key::Up => self.quality_cursor = self.quality_cursor.saturating_sub(1),
-            Key::Esc => self.mode = InputMode::Normal,
-            Key::Enter => {
+        match picker_key(&mut self.quality_cursor, Quality::ALL.len(), key) {
+            PickerKey::Close => self.mode = InputMode::Normal,
+            PickerKey::Pick => {
                 self.mode = InputMode::Normal;
                 self.quality = Quality::ALL[self.quality_cursor];
                 self.message = Some(format!("Quality: {}", self.quality.name()));
@@ -1593,12 +1613,10 @@ impl App {
     }
 
     fn on_tv_list_key(&mut self, key: Key) -> Vec<Effect> {
-        let last = self.tv_list.as_ref().map_or(0, |l| l.len().saturating_sub(1));
-        match key {
-            Key::Char('j') | Key::Down => self.tv_cursor = (self.tv_cursor + 1).min(last),
-            Key::Char('k') | Key::Up => self.tv_cursor = self.tv_cursor.saturating_sub(1),
-            Key::Esc => self.mode = InputMode::Normal,
-            Key::Enter => {
+        let rows = self.tv_list.as_ref().map_or(0, Vec::len);
+        match picker_key(&mut self.tv_cursor, rows, key) {
+            PickerKey::Close => self.mode = InputMode::Normal,
+            PickerKey::Pick => {
                 let Some(pick) = self.tv_list.as_ref().and_then(|l| l.get(self.tv_cursor)) else {
                     return vec![];
                 };

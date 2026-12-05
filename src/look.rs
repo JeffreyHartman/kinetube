@@ -84,25 +84,16 @@ impl Look {
     /// Read a saved Look. A missing or unknown value keeps its default, so
     /// a file from an older or newer kinetube never fails to load.
     pub fn parse(text: &str) -> Look {
-        let mut look = Look::default();
-        for line in text.lines() {
-            let Some((key, value)) = line.split_once('=') else { continue };
-            let value = value.trim();
-            match key.trim() {
-                "theme" => {
-                    if let Some(t) = Theme::ALL.iter().find(|t| key_name(t.name()) == value) {
-                        look.theme = *t;
-                    }
-                }
-                "layout" => {
-                    if let Some(l) = Layout::ALL.iter().find(|l| key_name(l.name()) == value) {
-                        look.layout = *l;
-                    }
-                }
-                _ => {}
-            }
+        let named = |key| crate::saved::value(text, key);
+        let default = Look::default();
+        Look {
+            theme: named("theme")
+                .and_then(|v| Theme::ALL.into_iter().find(|t| key_name(t.name()) == v))
+                .unwrap_or(default.theme),
+            layout: named("layout")
+                .and_then(|v| Layout::ALL.into_iter().find(|l| key_name(l.name()) == v))
+                .unwrap_or(default.layout),
         }
-        look
     }
 
     pub fn to_text(&self) -> String {

@@ -248,15 +248,11 @@ fn draw_quality(f: &mut Frame, app: &App, th: &Palette) {
         .iter()
         .enumerate()
         .map(|(i, q)| {
-            let here = i == app.quality_cursor();
-            let cursor = if here { th.cursor.to_string() } else { " ".repeat(th.cursor.chars().count()) };
-            let mark = if *q == app.quality() { "●" } else { " " };
-            let mut spans = vec![Span::raw(format!("{cursor}{mark} {:>5}", q.name()))];
+            let mut spans = vec![Span::raw(format!("{:>5}", q.name()))];
             if let Some(top) = tops_out.filter(|t| *t < q.height()) {
                 spans.push(Span::styled(format!("  this Video tops out at {top}p"), th.dim()));
             }
-            let line = Line::from(spans);
-            if here { line.style(Style::new().bg(th.select_bg).bold()) } else { line }
+            picker_row(th, i == app.quality_cursor(), *q == app.quality(), spans)
         })
         .collect();
     draw_picker(f, th, 44, " Quality · Enter pick · Esc close ", lines);
@@ -279,21 +275,24 @@ fn draw_tvs(f: &mut Frame, app: &App, th: &Palette) {
         .iter()
         .enumerate()
         .map(|(i, t)| {
-            let here = i == app.tv_cursor();
-            let cursor = if here { th.cursor.to_string() } else { " ".repeat(th.cursor.chars().count()) };
-            let mark = if Some(&t.tv.serial) == now { "●" } else { " " };
-            let line = if t.has_app {
-                Line::from(format!("{cursor}{mark} {}", t.name))
+            let name = if t.has_app {
+                Span::raw(t.name.clone())
             } else {
-                Line::from(vec![
-                    Span::raw(format!("{cursor}{mark} ")),
-                    Span::styled(format!("{}  developer mode off", t.name), th.dim()),
-                ])
+                Span::styled(format!("{}  developer mode off", t.name), th.dim())
             };
-            if here { line.style(Style::new().bg(th.select_bg).bold()) } else { line }
+            picker_row(th, i == app.tv_cursor(), Some(&t.tv.serial) == now, vec![name])
         })
         .collect();
     draw_picker(f, th, 52, title, lines);
+}
+
+/// One row of a picker: the cursor if `here`, a dot if it is the `current`
+/// choice, then `spans`.
+fn picker_row<'a>(th: &Palette, here: bool, current: bool, spans: Vec<Span<'a>>) -> Line<'a> {
+    let cursor = if here { th.cursor.to_string() } else { " ".repeat(th.cursor.chars().count()) };
+    let mark = if current { "●" } else { " " };
+    let line = Line::from([vec![Span::raw(format!("{cursor}{mark} "))], spans].concat());
+    if here { line.style(Style::new().bg(th.select_bg).bold()) } else { line }
 }
 
 /// A small box of `lines` in the middle of the screen, over everything.

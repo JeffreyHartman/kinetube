@@ -17,6 +17,15 @@
 
 use crate::domain::{Mode, Quality, QueueEntry, Tv, Video};
 
+/// The value of the first `key = value` line for `key` in a saved state
+/// file, trimmed. The Look, the Quality and the TV are saved this way.
+pub fn value<'a>(text: &'a str, key: &str) -> Option<&'a str> {
+    text.lines()
+        .filter_map(|l| l.split_once('='))
+        .find(|(k, _)| k.trim() == key)
+        .map(|(_, v)| v.trim())
+}
+
 /// The Quality as saved text: `quality = 720p`.
 pub fn quality_text(quality: Quality) -> String {
     format!("quality = {}\n", quality.name())
@@ -24,10 +33,8 @@ pub fn quality_text(quality: Quality) -> String {
 
 /// Read a saved Quality. A missing or unknown value gives 1080p.
 pub fn parse_quality(text: &str) -> Quality {
-    text.lines()
-        .filter_map(|l| l.split_once('='))
-        .filter(|(k, _)| k.trim() == "quality")
-        .find_map(|(_, v)| Quality::ALL.into_iter().find(|q| q.name() == v.trim()))
+    value(text, "quality")
+        .and_then(|v| Quality::ALL.into_iter().find(|q| q.name() == v))
         .unwrap_or_default()
 }
 
@@ -39,14 +46,12 @@ pub fn tv_text(tv: &Tv) -> String {
 /// Read a saved TV. A missing or damaged file gives no TV, so the next `t`
 /// scans for one.
 pub fn parse_tv(text: &str) -> Option<Tv> {
-    let value = |key: &str| {
-        text.lines()
-            .filter_map(|l| l.split_once('='))
-            .find(|(k, _)| k.trim() == key)
-            .map(|(_, v)| v.trim().to_string())
+    let field = |key: &str| {
+        value(text, key)
             .filter(|v| !v.is_empty() && v.chars().all(|c| c.is_ascii_graphic()))
+            .map(String::from)
     };
-    Some(Tv { address: value("address")?, serial: value("serial")? })
+    Some(Tv { address: field("address")?, serial: field("serial")? })
 }
 
 /// The Queue as saved text.
