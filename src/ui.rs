@@ -677,7 +677,8 @@ fn draw_bar(f: &mut Frame, area: Rect, app: &App, frame: u64, th: &Palette, tick
             Line::from(Span::styled(format!(" {s} finding stream…"), Style::new().fg(th.warn)))
         }
         None => Line::from(Span::styled(
-            " Enter play · l listen · a queue · t TV · P new player · / filter · s search · Space pause · n next",
+            // Space pause is left to the help screen, so c channel fits.
+            " Enter play · l listen · a queue · t TV · P new player · c channel · / filter · s search · n next",
             th.dim(),
         )),
     };
