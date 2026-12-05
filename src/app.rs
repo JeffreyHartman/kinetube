@@ -3,6 +3,7 @@
 //! perform. The runtime (main.rs) performs them and feeds results back as
 //! more `Msg`s. Terms follow GLOSSARY.md.
 
+use crate::look::Look;
 use crate::domain::{Details, Feed, Mode, Resolved, Video};
 use crate::player::{Placement, Status};
 use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
@@ -52,7 +53,29 @@ pub enum Msg {
     DetailsLoaded { id: String, result: Result<Details, String> },
     PlayerStarted { player: PlayerId, result: Result<(), String> },
     PlayerStatus { player: PlayerId, result: Result<Status, String> },
+    /// A line for the Log, from the runtime.
+    Log { text: String, kind: LogKind },
 }
+
+/// How a Log line is colored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LogKind {
+    Info,
+    Ok,
+    Warn,
+    Err,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct LogLine {
+    /// Ticks since kinetube started.
+    pub ticks: u64,
+    pub text: String,
+    pub kind: LogKind,
+}
+
+/// The Log keeps this many lines; older ones are dropped.
+pub const LOG_LINES: usize = 200;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Effect {
@@ -78,6 +101,8 @@ pub enum Effect {
     PollStatus(PlayerId),
     OpenUrl(String),
     CopyText(String),
+    /// Remember the Look for the next run.
+    SaveLook(Look),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -235,6 +260,8 @@ pub struct App {
     message: Option<String>,
     help: bool,
     quit: bool,
+    look: Look,
+    log: Vec<LogLine>,
 
     ticks: u64,
     rest_ticks: u64,
@@ -262,6 +289,11 @@ pub struct App {
 
 impl App {
     pub fn new() -> (App, Vec<Effect>) {
+        App::with_look(Look::default())
+    }
+
+    /// Start with a Look saved by an earlier run.
+    pub fn with_look(look: Look) -> (App, Vec<Effect>) {
         let lists = Tab::ALL
             .iter()
             .map(|t| {
@@ -282,6 +314,8 @@ impl App {
             message: None,
             help: false,
             quit: false,
+            look,
+            log: vec![],
             ticks: 0,
             rest_ticks: 0,
             thumbs_requested: HashSet::new(),
@@ -407,6 +441,14 @@ impl App {
         self.pending_now.len() + self.pending_queue.len()
     }
 
+    pub fn look(&self) -> Look {
+        self.look
+    }
+
+    pub fn log(&self) -> &[LogLine] {
+        &self.log
+    }
+
     pub fn help_open(&self) -> bool {
         self.help
     }
@@ -452,6 +494,13 @@ impl App {
                 }
                 vec![]
             }
+            Msg::Log { text, kind } => {
+                if self.log.len() == LOG_LINES {
+                    self.log.remove(0);
+                }
+                self.log.push(LogLine { ticks: self.ticks, text, kind });
+                vec![]
+            }
         }
     }
 
@@ -486,6 +535,21 @@ impl App {
             Key::Char('?') => {
                 self.help = true;
                 vec![]
+            }
+            Key::Char('T') => {
+                self.look.theme = self.look.theme.next();
+                self.message = Some(format!("Theme: {}", self.look.theme.name()));
+                vec![Effect::SaveLook(self.look)]
+            }
+            Key::Char('L') => {
+                let had_preview = self.look.layout.shows_preview();
+                self.look.layout = self.look.layout.next();
+                self.message = Some(format!("Layout: {}", self.look.layout.name()));
+                let mut fx = vec![Effect::SaveLook(self.look)];
+                if !had_preview {
+                    fx.extend(self.request_thumbnail());
+                }
+                fx
             }
             Key::Char(c @ '1'..='6') => self.switch_tab(Tab::ALL[c as usize - '1' as usize]),
             Key::Tab => self.switch_tab(Tab::ALL[(self.tab.index() + 1) % Tab::ALL.len()]),
@@ -747,6 +811,15 @@ impl App {
 
     fn selection_changed(&mut self) -> Vec<Effect> {
         self.rest_ticks = 0;
+        self.request_thumbnail()
+    }
+
+    /// The selected Video's thumbnail, unless the Layout draws none or it
+    /// was already requested.
+    fn request_thumbnail(&mut self) -> Vec<Effect> {
+        if !self.look.layout.shows_preview() {
+            return vec![];
+        }
         let Some(id) = self.selected().map(|v| v.id.clone()) else { return vec![] };
         if self.thumbs_requested.insert(id.clone()) {
             vec![Effect::FetchThumbnail(id)]

@@ -25,3 +25,11 @@
 **Queue**: the ordered list of Videos in a Player. When one Video ends, the next one starts. Each Player has its own Queue. Not a YouTube playlist: a Queue exists only while its Player is open.
 
 **Now Playing**: the Video the Active Player is on, with its position, length and paused state.
+
+**Theme**: the colors and border style kinetube draws with. **T** switches to the next Theme.
+
+**Layout**: how the screen is divided between the list, the preview and the Log. **L** switches to the next Layout. The Ticker Layout has no preview, so it fetches no thumbnails.
+
+**Look**: the current Theme and Layout together. kinetube remembers the Look between runs.
+
+**Log**: the lines kinetube shows about what it is doing in this run: Feed and Stream lookups with their times, Details fetches, and Player commands. Shown in a pane by every Layout except Classic. Not the same as the debug log file.

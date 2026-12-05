@@ -32,6 +32,7 @@ Press `?` inside the app for the full list.
 | `Space` `n` `←` `→` | Pause, next, seek 10 s |
 | `c` | Open the selected video's channel |
 | `o` / `y` | Open in browser / copy link |
+| `T` / `L` | Next Theme (Classic, Phosphor, Amber, Cyberpunk) / next Layout (Classic, Log strip, Log column, Top band, Ticker). kinetube remembers both. |
 | `q` | Quit. Players keep playing. |
 
 ## Settings

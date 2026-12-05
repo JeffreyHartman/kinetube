@@ -6,7 +6,8 @@
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use std::collections::HashMap;
-use kinetube::app::{App, Key, Msg, PlayerId};
+use kinetube::app::{App, Key, LogKind, Msg, PlayerId};
+use kinetube::look::Layout;
 use kinetube::domain::Feed;
 use kinetube::player::Status;
 use kinetube::ui::{self, View};
@@ -66,4 +67,19 @@ fn main() {
 
     app.update(Msg::Key(Key::Char('?')));
     show("help", &app);
+    app.update(Msg::Key(Key::Esc));
+
+    // Every other Layout, on Home with a few Log lines.
+    app.update(Msg::Key(Key::Char('1')));
+    for (text, kind) in [
+        ("feed Home: 5 videos in 4.3s", LogKind::Ok),
+        ("details jfKfPfyJRdk: watch page 704 ms", LogKind::Ok),
+        ("player 1 → append “Next up”", LogKind::Info),
+    ] {
+        app.update(Msg::Log { text: text.into(), kind });
+    }
+    for _ in 1..Layout::ALL.len() {
+        app.update(Msg::Key(Key::Char('L')));
+        show(&format!("layout {}", app.look().layout.name()), &app);
+    }
 }

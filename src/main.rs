@@ -13,7 +13,8 @@ use std::sync::Arc;
 use std::task::Poll;
 use std::time::Duration;
 use tokio::sync::{Semaphore, mpsc};
-use kinetube::app::{App, Effect, Key, Msg, PlayerId, TICK_MS};
+use kinetube::app::{App, Effect, Key, LogKind, Msg, PlayerId, TICK_MS};
+use kinetube::look::Look;
 use kinetube::domain::Mode;
 use kinetube::player::{self, Backend, Ipc};
 use kinetube::ui::{self, View};
@@ -79,7 +80,13 @@ async fn run(
     let cell_aspect = font.height as f32 / font.width.max(1) as f32;
     let mut view = View { thumbs: HashMap::new(), frame: 0, cell_aspect };
 
-    let (mut app, effects) = App::new();
+    let (mut app, effects) = App::with_look(load_look());
+    let player_name = match *rt.backend {
+        Backend::Iina(_) => "IINA",
+        Backend::Mpv => "mpv",
+    };
+    report(&tx, LogKind::Info, format!("kinetube started, Players open in {player_name}"));
+    report(&tx, LogKind::Info, format!("images: {:?}", picker.protocol_type()));
     for e in effects {
         rt.perform(e);
     }
@@ -90,8 +97,20 @@ async fn run(
     // Redraw after anything happens, and on every 5th tick for Now Playing
     // and spinners. Drawing 10×/s kept iTerm2 busy for nothing.
     let mut dirty = true;
+    let mut drawn_look = app.look();
     loop {
         if dirty {
+            // An iTerm2 thumbnail stays on screen until something is drawn
+            // over it, and a new Look moves every panel. Not
+            // `terminal.clear()`: it asks the terminal for the cursor
+            // position, and `keys` takes the answer first, so it times out.
+            if app.look() != drawn_look {
+                drawn_look = app.look();
+                use crossterm::terminal::{Clear, ClearType};
+                crossterm::execute!(std::io::stdout(), Clear(ClearType::All))?;
+                // Forget the last frame, so the next draw writes every cell.
+                terminal.swap_buffers();
+            }
             let started = std::time::Instant::now();
             terminal.draw(|f| ui::draw(f, &app, &mut view))?;
             let took = started.elapsed();
@@ -199,13 +218,15 @@ impl Runtime {
         tokio::spawn(async move {
             let _permit = slots.acquire().await;
             let started = std::time::Instant::now();
+            let what = if prefetch { "prefetch" } else { "resolve" };
+            report(&tx, LogKind::Info, format!("{what} {id}: yt-dlp lookup"));
             let result = if prefetch { y.prefetch(&id).await } else { y.resolve(&id).await };
             let result = result.map_err(|e| e.to_string());
-            let outcome = match &result {
-                Ok(_) => "ok".to_string(),
-                Err(e) => format!("failed: {e}"),
-            };
-            log(&format!("resolve {id}: {outcome} in {:.1}s", started.elapsed().as_secs_f32()));
+            let secs = started.elapsed().as_secs_f32();
+            match &result {
+                Ok(_) => report(&tx, LogKind::Ok, format!("{what} {id}: ok in {secs:.1}s")),
+                Err(e) => report(&tx, LogKind::Err, format!("{what} {id}: failed in {secs:.1}s: {e}")),
+            }
             let _ = tx.send(Msg::Resolved { id, result });
         })
     }
@@ -220,10 +241,12 @@ impl Runtime {
                 let y = self.ytdlp.clone();
                 tokio::spawn(async move {
                     let started = std::time::Instant::now();
+                    report(&tx, LogKind::Info, format!("feed {}: yt-dlp lookup", feed.label()));
                     let result = y.feed(&feed).await.map_err(|e| e.to_string());
+                    let secs = started.elapsed().as_secs_f32();
                     match &result {
-                        Ok(v) => log(&format!("feed {}: {} videos in {:.1}s", feed.label(), v.len(), started.elapsed().as_secs_f32())),
-                        Err(e) => log(&format!("feed {}: {e}", feed.label())),
+                        Ok(v) => report(&tx, LogKind::Ok, format!("feed {}: {} videos in {secs:.1}s", feed.label(), v.len())),
+                        Err(e) => report(&tx, LogKind::Err, format!("feed {}: {e}", feed.label())),
                     }
                     let _ = tx.send(Msg::FeedLoaded { feed, result });
                 });
@@ -239,6 +262,7 @@ impl Runtime {
                 if let Some((running, task)) = self.prefetch.take() {
                     if running == id {
                         task.abort();
+                        report(&tx, LogKind::Warn, format!("prefetch {id}: cancelled"));
                     } else {
                         self.prefetch = Some((running, task));
                     }
@@ -246,9 +270,12 @@ impl Runtime {
             }
             Effect::FetchDetails(id) => {
                 tokio::task::spawn_blocking(move || {
+                    let started = std::time::Instant::now();
                     let result = kinetube::watchpage::fetch(&id).map_err(|e| e.to_string());
-                    if let Err(e) = &result {
-                        log(&format!("details {id}: {e}"));
+                    let ms = started.elapsed().as_millis();
+                    match &result {
+                        Ok(_) => report(&tx, LogKind::Ok, format!("details {id}: watch page {ms} ms")),
+                        Err(e) => report(&tx, LogKind::Err, format!("details {id}: {e}")),
                     }
                     let _ = tx.send(Msg::DetailsLoaded { id, result });
                 });
@@ -263,6 +290,7 @@ impl Runtime {
                 });
             }
             Effect::StartPlayer { player, stream, title, mode } => {
+                report(&tx, LogKind::Info, format!("player {}: start {mode:?} “{title}”", player.0));
                 let (ptx, prx) = mpsc::unbounded_channel();
                 self.players.insert(player, ptx);
                 let backend = self.backend.clone();
@@ -277,6 +305,7 @@ impl Runtime {
                     .spawn();
             }
             Effect::CopyText(text) => copy_to_clipboard(&text),
+            Effect::SaveLook(look) => save_look(&look),
             other => {
                 let player = match &other {
                     Effect::Load { player, .. }
@@ -319,14 +348,17 @@ async fn player_task(
             ipc
         }
         Err(e) => {
-            log(&format!("player {} failed to start: {e}", player.0));
+            report(&tx, LogKind::Err, format!("player {} failed to start: {e}", player.0));
             let _ = tx.send(Msg::PlayerStarted { player, result: Err(e.to_string()) });
             return;
         }
     };
-    log(&format!("player {} started", player.0));
+    report(&tx, LogKind::Ok, format!("player {} started", player.0));
     while let Some(PlayerCmd::Effect(e)) = cmds.recv().await {
         let what = format!("{e:?}");
+        if let Some(cmd) = describe(&e) {
+            report(&tx, LogKind::Info, format!("player {} → {cmd}", player.0));
+        }
         let r = match e {
             Effect::Load { stream, title, mode, at, .. } => ipc.load(&stream, &title, mode, at).await,
             Effect::TogglePause(_) => ipc.toggle_pause().await,
@@ -339,7 +371,7 @@ async fn player_task(
                 let closed = result.is_err();
                 let _ = tx.send(Msg::PlayerStatus { player, result });
                 if closed {
-                    log(&format!("player {} closed", player.0));
+                    report(&tx, LogKind::Warn, format!("player {} closed", player.0));
                     break;
                 }
                 Ok(())
@@ -348,6 +380,7 @@ async fn player_task(
         };
         if let Err(err) = &r {
             log(&format!("player {}: {} failed: {err}", player.0, truncate(&what, 120)));
+            let _ = tx.send(Msg::Log { text: format!("player {}: command failed: {err}", player.0), kind: LogKind::Err });
         }
         if r.is_err() && ipc.status().await.is_err() {
             let _ = tx.send(Msg::PlayerStatus { player, result: Err("player closed".into()) });
@@ -355,6 +388,47 @@ async fn player_task(
         }
     }
     let _ = std::fs::remove_file(&socket);
+}
+
+/// A Player command as the Log shows it. Polls are not shown.
+fn describe(e: &Effect) -> Option<String> {
+    Some(match e {
+        Effect::Load { title, at: player::Placement::Now, .. } => format!("replace “{title}”"),
+        Effect::Load { title, .. } => format!("append “{title}”"),
+        Effect::TogglePause(_) => "pause / resume".into(),
+        Effect::Next(_) => "next".into(),
+        Effect::Seek(_, s) => format!("seek {s:+.0}s"),
+        Effect::PlayIndex(_, i) => format!("play entry {}", i + 1),
+        Effect::RemoveIndex(_, i) => format!("remove entry {}", i + 1),
+        _ => return None,
+    })
+}
+
+/// Write a line to the debug log file and show it in the Log.
+fn report(tx: &mpsc::UnboundedSender<Msg>, kind: LogKind, text: String) {
+    log(&text);
+    let _ = tx.send(Msg::Log { text, kind });
+}
+
+/// ~/.local/state/kinetube/look: the Look from the last run. Not a
+/// setting; kinetube rewrites it whenever T or L is pressed.
+fn look_path() -> PathBuf {
+    let base = std::env::var("XDG_STATE_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".local/state"));
+    base.join("kinetube").join("look")
+}
+
+fn load_look() -> Look {
+    std::fs::read_to_string(look_path()).map(|t| Look::parse(&t)).unwrap_or_default()
+}
+
+fn save_look(look: &Look) {
+    let path = look_path();
+    let _ = std::fs::create_dir_all(path.parent().unwrap());
+    if let Err(e) = std::fs::write(&path, look.to_text()) {
+        log(&format!("saving the Look to {}: {e}", path.display()));
+    }
 }
 
 fn log_path() -> PathBuf {

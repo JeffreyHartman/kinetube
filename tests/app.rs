@@ -819,3 +819,89 @@ fn queue_additions_waiting_on_a_stream_are_listed_until_they_reach_the_player() 
     resolve_ok(&mut app, "b2");
     assert_eq!(app.waiting_for_queue(), Vec::<String>::new());
 }
+
+// ---- Look: Theme, Layout, Log ----------------------------------------------
+
+use kinetube::app::{LogKind, LOG_LINES};
+use kinetube::look::{Layout, Look, Theme};
+
+#[test]
+fn t_switches_to_the_next_theme_and_saves_the_look() {
+    let mut app = home_loaded();
+    let fx = press(&mut app, "T");
+    let look = Look { theme: Theme::Phosphor, layout: Layout::Classic };
+    assert_eq!(app.look(), look);
+    assert_eq!(fx, vec![Effect::SaveLook(look)]);
+    assert_eq!(app.message(), Some("Theme: Phosphor"));
+}
+
+#[test]
+fn l_switches_to_the_next_layout_and_saves_the_look() {
+    let mut app = home_loaded();
+    let fx = press(&mut app, "L");
+    let look = Look { theme: Theme::Classic, layout: Layout::LogStrip };
+    assert_eq!(app.look(), look);
+    assert_eq!(fx, vec![Effect::SaveLook(look)]);
+    assert_eq!(app.message(), Some("Layout: Log strip"));
+}
+
+#[test]
+fn t_and_l_are_typed_while_filtering() {
+    let mut app = home_loaded();
+    let fx = press(&mut app, "/TL");
+    assert_eq!(app.input(), "TL");
+    assert_eq!(app.look(), Look::default());
+    assert!(fx.iter().all(|e| !matches!(e, Effect::SaveLook(_))));
+}
+
+#[test]
+fn the_app_starts_with_the_saved_look() {
+    let look = Look { theme: Theme::Amber, layout: Layout::TopBand };
+    let (app, fx) = App::with_look(look);
+    assert_eq!(app.look(), look);
+    assert_eq!(fx, vec![Effect::LoadFeed(Feed::Home)]);
+}
+
+fn ticker_loaded() -> (App, Vec<Effect>) {
+    let (mut app, _) = App::with_look(Look { theme: Theme::Classic, layout: Layout::Ticker });
+    let fx = app.update(Msg::FeedLoaded { feed: Feed::Home, result: Ok(three()) });
+    (app, fx)
+}
+
+#[test]
+fn the_ticker_layout_fetches_no_thumbnails() {
+    let (mut app, mut fx) = ticker_loaded();
+    fx.extend(press(&mut app, "jj"));
+    assert!(fx.iter().all(|e| !matches!(e, Effect::FetchThumbnail(_))), "{fx:?}");
+}
+
+#[test]
+fn leaving_the_ticker_layout_fetches_the_selected_thumbnail() {
+    let (mut app, _) = ticker_loaded();
+    press(&mut app, "j");
+    let fx = press(&mut app, "L");
+    assert!(fx.contains(&Effect::FetchThumbnail("b2".into())), "{fx:?}");
+}
+
+#[test]
+fn log_lines_are_stamped_with_the_tick_they_arrived_on() {
+    let (mut app, _) = App::new();
+    for _ in 0..25 {
+        app.update(Msg::Tick);
+    }
+    app.update(Msg::Log { text: "feed Home: 40 videos in 4.3s".into(), kind: LogKind::Ok });
+    let line = app.log().last().unwrap();
+    assert_eq!(line.ticks, 25);
+    assert_eq!(line.text, "feed Home: 40 videos in 4.3s");
+    assert_eq!(line.kind, LogKind::Ok);
+}
+
+#[test]
+fn the_log_keeps_only_the_newest_lines() {
+    let (mut app, _) = App::new();
+    for i in 0..LOG_LINES + 5 {
+        app.update(Msg::Log { text: format!("line {i}"), kind: LogKind::Info });
+    }
+    assert_eq!(app.log().len(), LOG_LINES);
+    assert_eq!(app.log().first().unwrap().text, "line 5");
+}

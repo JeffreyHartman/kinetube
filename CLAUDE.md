@@ -16,6 +16,7 @@ An Elm-style loop:
 - `src/watchpage.rs` gets Details from the watch page HTML in under a second, without the 7–15 s yt-dlp lookup.
 - `src/thumbs.rs` downloads thumbnails, picks the terminal image protocol (`thumbs::picker`), and draws iTerm2 thumbnails (`thumbs::Iterm2Image`).
 - `src/player.rs` launches Players and speaks the mpv JSON IPC protocol; see `docs/adr/0001`.
+- `src/look.rs` names the Themes and Layouts and reads and writes the saved Look. `src/ui.rs` maps each Theme to its colors (`Palette`) and each Layout to a screen split.
 - `src/ui.rs` draws `App` state with ratatui and never changes it. In iTerm2, a thumbnail is the original JPEG, and iTerm2 scales it (`thumbs::Iterm2Image`). Elsewhere thumbnails render through ratatui-image, which detects Kitty or Sixel support and falls back to colored blocks.
 
 Time inside `app.rs` is counted in `Msg::Tick`s (100 ms). Prefetch, Now Playing polling and Stream freshness all count ticks, so tests never sleep.
@@ -64,4 +65,6 @@ On Linux, `Backend::detect` falls back to mpv, and cookies default to Firefox.
 
 ## Settings
 
-Environment variables only: `KINE_BROWSER` (cookie source), `KINE_MAX_HEIGHT`, `KINE_YTDLP` (defaults in `YtDlp::from_env`), and `KINE_IMAGES` (`iterm`, `kitty`, `sixel` or `blocks`; see `thumbs::picker`). iTerm2 answers the Kitty graphics query but draws nothing, so iTerm2 is always forced to its own protocol.
+The Look (Theme and Layout) is state, not a setting. `T` and `L` change it, and `main.rs` saves it to `~/.local/state/kinetube/look` (or `$XDG_STATE_HOME/kinetube/look`) and reads it at startup. To add a Theme or Layout, add a variant to `look.rs`, then its `Palette` or screen split in `ui.rs`.
+
+Settings are environment variables only: `KINE_BROWSER` (cookie source), `KINE_MAX_HEIGHT`, `KINE_YTDLP` (defaults in `YtDlp::from_env`), and `KINE_IMAGES` (`iterm`, `kitty`, `sixel` or `blocks`; see `thumbs::picker`). iTerm2 answers the Kitty graphics query but draws nothing, so iTerm2 is always forced to its own protocol.
