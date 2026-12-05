@@ -774,10 +774,7 @@ impl App {
                     vec![]
                 }
             }
-            Key::Char('d') if queue_tab => {
-                self.remove_queue_row(self.queue_cursor);
-                vec![]
-            }
+            Key::Char('d') if queue_tab => self.remove_queue_row(self.queue_cursor),
             Key::Char('C') if queue_tab && !self.queue.is_empty() => {
                 self.mode = InputMode::ClearQueue;
                 vec![]
@@ -1357,23 +1354,25 @@ impl App {
         }
     }
 
-    fn remove_queue_row(&mut self, i: usize) {
+    fn remove_queue_row(&mut self, i: usize) -> Vec<Effect> {
         if i >= self.queue.len() {
-            return;
+            return vec![];
         }
         self.queue_mut().remove(i);
+        let mut fx = vec![];
         if i < self.queue_row {
             self.queue_row -= 1;
         } else if i == self.queue_row && self.playing == Playing::Queue {
             if self.queue_waits_for.take().is_some() {
                 // Its Stream never arrived: the next entry plays instead.
-                self.playing = Playing::Nothing;
+                fx = self.play_queue();
             } else {
                 // Its Video plays on; the Queue continues after it.
                 self.playing = Playing::RightAway { then_queue: true };
             }
         }
         self.clamp_queue_cursor();
+        fx
     }
 
     /// Empty the Queue. A Video it is playing plays on, and then the

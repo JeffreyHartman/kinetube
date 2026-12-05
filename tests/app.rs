@@ -991,6 +991,20 @@ fn d_on_the_playing_row_lets_the_video_finish_then_the_queue_goes_on() {
 }
 
 #[test]
+fn d_on_a_row_still_finding_its_stream_plays_the_next_entry() {
+    let mut app = home_loaded();
+    resolve_ok(&mut app, "b2");
+    press(&mut app, "a"); // the Queue waits on a1's lookup
+    press(&mut app, "ja"); // b2, already resolved
+    press(&mut app, "5");
+    assert_eq!(app.queue_finding_stream(), Some(0));
+    assert_eq!(no_saves(press(&mut app, "d")), vec![start(P1, "b2", "Rainy jazz cafe", Mode::Watch)]);
+    assert_eq!(queue_ids(&app), vec!["b2"]);
+    assert_eq!(app.queue_playing_row(), Some(0));
+    assert_eq!(resolve_ok(&mut app, "a1"), vec![], "a1's late lookup plays nothing");
+}
+
+#[test]
 fn closing_the_player_keeps_the_queue_and_the_next_start_plays_the_top_entry() {
     let mut app = all_resolved();
     press(&mut app, "aja"); // a1 plays, b2
