@@ -28,7 +28,8 @@ fn main() {
     let feed = std::fs::read_to_string("tests/fixtures/search_flat.json").unwrap();
     let videos = kinetube::ytdlp::parse_feed(&feed).unwrap();
     let full = std::fs::read_to_string("tests/fixtures/video_full.json").unwrap();
-    let resolved = kinetube::ytdlp::parse_resolved(&full, 1080).unwrap();
+    let resolved = kinetube::ytdlp::parse_resolved(&full).unwrap();
+    let full_resolved = resolved.clone();
 
     let (mut app, _) = App::new();
     show("loading", &app);
@@ -81,6 +82,19 @@ fn main() {
 
     app.update(Msg::Key(Key::Char('?')));
     show("help", &app);
+    app.update(Msg::Key(Key::Esc));
+
+    // A Video that tops out at 720p plays; the picker notes 1080p.
+    app.update(Msg::Key(Key::Char('1')));
+    app.update(Msg::Key(Key::Char('G')));
+    let id = app.selected().unwrap().id.clone();
+    let mut low = full_resolved.clone();
+    low.watch.retain(|w| w.height <= 720);
+    app.update(Msg::Resolved { id, result: Ok(low) });
+    app.update(Msg::Key(Key::Enter));
+    app.update(Msg::Key(Key::Char('Q')));
+    app.update(Msg::Key(Key::Char('j')));
+    show("quality picker, a Video that tops out at 720p", &app);
     app.update(Msg::Key(Key::Esc));
 
     // Every other Layout, on Home with a few Log lines.

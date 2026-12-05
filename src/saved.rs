@@ -1,5 +1,6 @@
-//! State saved between runs in the state folder, next to the Look. Not
-//! settings: kinetube rewrites these files itself. Terms match GLOSSARY.md.
+//! State saved between runs in the state folder, next to the Look: the Queue
+//! and the Quality. Not settings: kinetube rewrites these files itself.
+//! Terms match GLOSSARY.md.
 //!
 //! The Queue is one line per entry, fields separated by tabs:
 //!
@@ -15,7 +16,21 @@
 //! half-watched Video starts next time; empty or missing means the beginning.
 
 use crate::app::QueueEntry;
-use crate::domain::{Mode, Video};
+use crate::domain::{Mode, Quality, Video};
+
+/// The Quality as saved text: `quality = 720p`.
+pub fn quality_text(quality: Quality) -> String {
+    format!("quality = {}\n", quality.name())
+}
+
+/// Read a saved Quality. A missing or unknown value gives 1080p.
+pub fn parse_quality(text: &str) -> Quality {
+    text.lines()
+        .filter_map(|l| l.split_once('='))
+        .filter(|(k, _)| k.trim() == "quality")
+        .find_map(|(_, v)| Quality::ALL.into_iter().find(|q| q.name() == v.trim()))
+        .unwrap_or_default()
+}
 
 /// The Queue as saved text.
 pub fn queue_text(queue: &[QueueEntry]) -> String {

@@ -65,19 +65,70 @@ pub struct Details {
     pub channel_url: Option<String>,
 }
 
+/// The tallest picture kinetube asks for in Watch. One Quality covers every
+/// Player. A Video that tops out lower plays its tallest picture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Quality {
+    #[default]
+    P1080,
+    P720,
+    P480,
+    P360,
+}
+
+impl Quality {
+    pub const ALL: [Quality; 4] = [Quality::P1080, Quality::P720, Quality::P480, Quality::P360];
+
+    pub fn height(self) -> u32 {
+        match self {
+            Quality::P1080 => 1080,
+            Quality::P720 => 720,
+            Quality::P480 => 480,
+            Quality::P360 => 360,
+        }
+    }
+
+    /// "1080p".
+    pub fn name(self) -> String {
+        format!("{}p", self.height())
+    }
+}
+
+/// One Watch Stream: H.264 video and audio together, at one height.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WatchStream {
+    pub height: u32,
+    pub url: String,
+}
+
 /// Details plus the Streams for both Modes, from one yt-dlp call.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Resolved {
     pub details: Details,
-    pub watch: Option<String>,
+    /// One Watch Stream per available height, tallest first.
+    pub watch: Vec<WatchStream>,
     pub listen: Option<String>,
 }
 
 impl Resolved {
-    pub fn stream(&self, mode: Mode) -> Option<&str> {
+    /// The Stream to play in `mode` at `quality`. Every Stream choice goes
+    /// through here. Watch takes the tallest height at or below the Quality,
+    /// or the shortest height when none is that short. Listen ignores Quality.
+    pub fn stream(&self, mode: Mode, quality: Quality) -> Option<&str> {
         match mode {
-            Mode::Watch => self.watch.as_deref(),
+            Mode::Watch => self
+                .watch
+                .iter()
+                .filter(|w| w.height <= quality.height())
+                .max_by_key(|w| w.height)
+                .or_else(|| self.watch.iter().min_by_key(|w| w.height))
+                .map(|w| w.url.as_str()),
             Mode::Listen => self.listen.as_deref(),
         }
+    }
+
+    /// The tallest Watch height this Video has.
+    pub fn tallest(&self) -> Option<u32> {
+        self.watch.iter().map(|w| w.height).max()
     }
 }

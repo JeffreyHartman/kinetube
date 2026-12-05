@@ -14,7 +14,7 @@ mpv and IINA can play a YouTube page URL directly through their built-in yt-dlp 
 
 kinetube runs `yt-dlp -J` itself (`ytdlp::YtDlp::resolve`). One call returns the Details and every format. `ytdlp::parse_resolved` chooses:
 
-- **Watch:** one format with H.264 (`avc1`) video *and* audio, at most `max_height`. It prefers English audio (YouTube adds dubbed tracks), then height, then HLS. Above 360p, YouTube's combined streams are all HLS.
+- **Watch:** one format per height with H.264 (`avc1`) video *and* audio. English audio comes first across all heights (YouTube adds dubbed tracks), then HLS within a height. Above 360p, YouTube's combined streams are all HLS. `Resolved::stream` picks the height for the Quality: the tallest at or below it, else the shortest.
 - **Listen:** audio only. It prefers English, then m4a, then bitrate.
 
 The Player receives a direct Stream URL and runs with `ytdl=no`. Prefetch starts the lookup when the cursor rests on a Video.

@@ -65,9 +65,9 @@ On Linux, `Backend::detect` falls back to mpv, and cookies default to Firefox.
 
 ## Settings
 
-The Look (Theme and Layout) is state, not a setting. `T` and `L` change it, and `main.rs` saves it to `~/.local/state/kinetube/look` (or `$XDG_STATE_HOME/kinetube/look`) and reads it at startup. To add a Theme or Layout, add a variant to `look.rs`, then its `Palette` or screen split in `ui.rs`. The Queue is state too: `App` emits `Effect::SaveQueue` after every Queue change, `main.rs` writes it to `queue` in the same folder, and `saved.rs` holds the file format.
+The Look (Theme and Layout) is state, not a setting. `T` and `L` change it, and `main.rs` saves it to `~/.local/state/kinetube/look` (or `$XDG_STATE_HOME/kinetube/look`) and reads it at startup. To add a Theme or Layout, add a variant to `look.rs`, then its `Palette` or screen split in `ui.rs`. The Queue is state too: `App` emits `Effect::SaveQueue` after every Queue change, `main.rs` writes it to `queue` in the same folder, and `saved.rs` holds the file format. So is the Quality: `Q` picks it, `Effect::SaveQuality` saves it to `quality`, and `Resolved::stream` picks the Watch Stream for it.
 
-Settings are environment variables only: `KINE_BROWSER` (cookie source), `KINE_MAX_HEIGHT`, `KINE_YTDLP` (defaults in `YtDlp::from_env`), and `KINE_IMAGES` (`iterm`, `kitty`, `sixel` or `blocks`; see `thumbs::picker`). iTerm2 answers the Kitty graphics query but draws nothing, so iTerm2 is always forced to its own protocol.
+Settings are environment variables only: `KINE_BROWSER` (cookie source), `KINE_YTDLP` (defaults in `YtDlp::from_env`), and `KINE_IMAGES` (`iterm`, `kitty`, `sixel` or `blocks`; see `thumbs::picker`). iTerm2 answers the Kitty graphics query but draws nothing, so iTerm2 is always forced to its own protocol.
 
 ## Agent skills
 
