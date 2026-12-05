@@ -109,9 +109,11 @@ fn start_turns_the_tv_on_then_launches_the_app_at_the_position() {
     );
 }
 
-/// What `query/media-player` said on the real TV while the kinetube app
-/// played YouTube's combined 720p HLS Stream (format 95). A one-quality
-/// playlist reports `bitrate="128000"` and `width="0"`; the picture was fine.
+/// A `query/media-player` reply while the kinetube app plays YouTube's
+/// combined 720p HLS Stream (format 95), built from what the real TV
+/// reported on issue #3: a one-quality playlist shows `bitrate="128000"` and
+/// `width="0"`, though the picture is fine. Replace it with a captured
+/// reply when `cargo run --example tv` next runs on the TV.
 const PLAYING_HLS: &str = include_str!("fixtures/roku_media_player_hls.xml");
 
 fn paused(xml: &str) -> String {
