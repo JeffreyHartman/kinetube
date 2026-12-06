@@ -19,6 +19,10 @@ use kinetube::ytdlp::YtDlp;
 async fn main() -> anyhow::Result<()> {
     let y = YtDlp::from_env();
     println!("yt-dlp: {} · cookies from {}", y.bin.display(), y.browser);
+    match y.start_helper().await {
+        Ok(v) => println!("lookup helper: yt-dlp {v}"),
+        Err(why) => println!("no lookup helper, lookups use yt-dlp: {why}"),
+    }
 
     let t = Instant::now();
     let home = y.feed(&Feed::Home).await?;

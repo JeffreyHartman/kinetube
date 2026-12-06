@@ -2,8 +2,12 @@
 //! comes through here: Feeds, Details and Streams.
 
 use crate::domain::{Feed, Video};
+pub use crate::helper::HelperCommand;
+use crate::helper::{Helper, HelperError};
 use anyhow::{Context, Result};
 use serde::Deserialize;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// How many Videos a Search or Channel lists.
 pub const LIST_LEN: usize = 40;
@@ -192,16 +196,104 @@ pub fn parse_resolved(json: &str) -> Result<crate::domain::Resolved> {
 }
 
 /// Settings for running yt-dlp. Read from the environment once at startup.
-#[derive(Debug, Clone)]
+///
+/// Stream lookups run in the lookup helper (`crate::helper`, ADR 0006) when
+/// it starts, and in the folder build at `bin` when it can't, or once it has
+/// exited. Feeds always use the folder build.
+#[derive(Clone)]
 pub struct YtDlp {
     pub bin: std::path::PathBuf,
     /// Browser whose YouTube login cookies yt-dlp reads.
     pub browser: String,
+    helper: Option<HelperCommand>,
+    state: Arc<HelperState>,
 }
 
+#[derive(Default)]
+struct HelperState {
+    started: tokio::sync::OnceCell<Result<Arc<Helper>, String>>,
+    /// Whether the reason the helper can't be used has been told once.
+    reason_logged: AtomicBool,
+}
+
+impl std::fmt::Debug for YtDlp {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("YtDlp")
+            .field("bin", &self.bin)
+            .field("browser", &self.browser)
+            .field("helper", &self.helper.as_ref().map(|h| &h.program))
+            .finish()
+    }
+}
+
+/// Which yt-dlp ran a lookup. The Log names it on each lookup line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Via {
+    /// A forked child of the lookup helper.
+    Helper,
+    /// The folder build, one process per lookup.
+    Folder,
+}
+
+impl std::fmt::Display for Via {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Via::Helper => "helper",
+            Via::Folder => "yt-dlp",
+        })
+    }
+}
+
+/// A finished Stream lookup.
+pub struct Outcome {
+    pub via: Via,
+    /// The priority of the lookup that gave this answer. In a race (see
+    /// `YtDlp::race`), which of the two won.
+    pub priority: Priority,
+    /// Why the helper was not used, the first time a lookup falls back to
+    /// the folder build (unless `start_helper` has told it already).
+    pub no_helper_reason: Option<String>,
+    pub result: Result<crate::domain::Resolved>,
+}
+
+/// A lookup run through `YtDlp::look_up_in_slot`.
+pub struct Finished {
+    pub outcome: Outcome,
+    /// How long the lookup that answered ran, from when it started (after
+    /// its wait for a slot).
+    pub secs: f32,
+    /// Whether a play lookup raced this Prefetch.
+    pub raced: bool,
+}
+
+/// What `YtDlp::look_up_in_slot` reports as it goes, for the Log.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Progress {
+    /// It got a slot and starts at this priority.
+    Started(Priority),
+    /// A play came for the Prefetch while it waited for a slot: it goes on
+    /// as the play lookup, at normal priority, in the Prefetch's place.
+    PlayTookThePlace,
+    /// A play came for the running Prefetch, which has run this many
+    /// seconds: a normal-priority lookup races it without a slot.
+    Raced(f32),
+}
+
+/// The venv the helper runs on, under $HOME, unless `KINE_HELPER_VENV`
+/// names another.
+pub const HELPER_VENV: &str = ".local/opt/kine-helper";
+
+/// The helper script, embedded in the binary. See `crate::helper`.
+pub const HELPER_SCRIPT: &str = include_str!("helper.py");
+
 impl YtDlp {
-    /// `KINE_YTDLP` and `KINE_BROWSER` override the defaults: yt-dlp from
-    /// PATH (or ~/.local/bin), Safari on macOS / Firefox elsewhere.
+    pub fn new(bin: std::path::PathBuf, browser: String, helper: Option<HelperCommand>) -> Self {
+        YtDlp { bin, browser, helper, state: Arc::default() }
+    }
+
+    /// `KINE_YTDLP`, `KINE_BROWSER` and `KINE_HELPER_VENV` override the
+    /// defaults: yt-dlp from PATH (or ~/.local/bin), Safari on macOS /
+    /// Firefox elsewhere, and the helper venv at ~/.local/opt/kine-helper.
     pub fn from_env() -> Self {
         let home = std::env::var("HOME").unwrap_or_default();
         let bin = std::env::var("KINE_YTDLP").map(Into::into).unwrap_or_else(|_| {
@@ -209,9 +301,54 @@ impl YtDlp {
             if local.exists() { local } else { "yt-dlp".into() }
         });
         let default_browser = if cfg!(target_os = "macos") { "safari" } else { "firefox" };
-        YtDlp {
-            bin,
-            browser: std::env::var("KINE_BROWSER").unwrap_or_else(|_| default_browser.into()),
+        let browser = std::env::var("KINE_BROWSER").unwrap_or_else(|_| default_browser.into());
+        let venv = std::env::var_os("KINE_HELPER_VENV")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::path::PathBuf::from(&home).join(HELPER_VENV));
+        // -I: ignore PYTHON* variables, the user's site-packages and the
+        // working directory. The venv's packages still load.
+        let mut args: Vec<std::ffi::OsString> =
+            vec!["-I".into(), "-c".into(), HELPER_SCRIPT.into(), browser.clone().into()];
+        args.extend(LOOKUP_OPTIONS.iter().map(Into::into));
+        let helper = HelperCommand::new(venv.join("bin/python"), args);
+        YtDlp::new(bin, browser, Some(helper))
+    }
+
+    /// Start the lookup helper now, so the first lookup does not wait for
+    /// it. Gives yt-dlp's version in the helper, or why lookups will use
+    /// the folder build. A lookup starts it itself if this was not called.
+    pub async fn start_helper(&self) -> Result<String, String> {
+        let started = self.helper().await.map(|h| h.version.clone());
+        if started.is_err() {
+            self.state.reason_logged.store(true, Ordering::Relaxed);
+        }
+        started
+    }
+
+    /// The running helper's notes (its cookie reads), for the debug log
+    /// file. `None` without a helper, or after the first call.
+    pub async fn helper_notes(&self) -> Option<tokio::sync::mpsc::UnboundedReceiver<crate::helper::Note>> {
+        self.helper().await.ok()?.take_notes()
+    }
+
+    async fn helper(&self) -> Result<Arc<Helper>, String> {
+        let Some(cmd) = &self.helper else { return Err("no helper configured".into()) };
+        let helper = self
+            .state
+            .started
+            .get_or_init(|| async {
+                let helper = Helper::start(cmd, &child_path()).await.map(Arc::new);
+                // The helper caches players; the folder build does not.
+                if helper.is_ok() {
+                    let _ = tokio::task::spawn_blocking(|| keep_newest_cached_player(&player_cache_dir())).await;
+                }
+                helper
+            })
+            .await
+            .clone()?;
+        match helper.gone() {
+            Some(reason) => Err(reason),
+            None => Ok(helper),
         }
     }
 
@@ -267,39 +404,212 @@ impl YtDlp {
     }
 
     pub async fn resolve(&self, video_id: &str) -> Result<crate::domain::Resolved> {
-        self.resolve_at(video_id, Priority::Normal).await
+        self.look_up(video_id, Priority::Normal).await.result
     }
 
     /// `resolve` at low CPU priority: the UI and any playing Player get the
     /// CPU first. One lookup is ~7 s of CPU, close to a whole core on the
     /// target Macs.
     pub async fn prefetch(&self, video_id: &str) -> Result<crate::domain::Resolved> {
-        self.resolve_at(video_id, Priority::Low).await
+        self.look_up(video_id, Priority::Low).await.result
     }
 
-    async fn resolve_at(&self, video_id: &str, priority: Priority) -> Result<crate::domain::Resolved> {
-        let json = self.run(&resolve_args(video_id), priority).await?;
-        parse_resolved(&json)
+    /// One Video's Stream lookup, saying which yt-dlp ran it. In the helper
+    /// when it runs, else in the folder build. Dropping the future stops
+    /// the lookup on either path. Both paths ask `LOOKUP_CLIENTS`, and an
+    /// embed-disabled Video runs once more with yt-dlp's default clients.
+    pub async fn look_up(&self, video_id: &str, priority: Priority) -> Outcome {
+        let (via, no_helper_reason, json) = match self.lookup_json(video_id, priority, true).await {
+            (_, reason, Err(e)) if is_embed_disabled(&e.to_string()) => {
+                let (via, again, json) = self.lookup_json(video_id, priority, false).await;
+                (via, reason.or(again), json)
+            }
+            first => first,
+        };
+        Outcome { via, priority, no_helper_reason, result: json.and_then(|j| parse_resolved(&j)) }
+    }
+
+    /// A play waits for `running`, a Prefetch of the same Video at nice 10:
+    /// race a normal-priority lookup against it (ADR 0006). The first
+    /// successful answer wins, and the other future is dropped, which
+    /// cancels its helper child or kills its folder-build process. A failed
+    /// first answer waits for the other; the race fails only if both do.
+    pub async fn race(&self, video_id: &str, running: impl std::future::Future<Output = Outcome>) -> Outcome {
+        let play = self.look_up(video_id, Priority::Normal);
+        let (mut running, mut play) = (std::pin::pin!(running), std::pin::pin!(play));
+        let (first, second) = tokio::select! {
+            o = &mut running => if o.result.is_ok() { return o } else { (o, play.await) },
+            o = &mut play => if o.result.is_ok() { return o } else { (o, running.await) },
+        };
+        let no_helper_reason = first.no_helper_reason.clone().or(second.no_helper_reason.clone());
+        let winner = if second.result.is_ok() { second } else { first };
+        Outcome { no_helper_reason, ..winner }
+    }
+
+    /// One Stream lookup that waits for one of `slots` first, so at most
+    /// that many run at once (main.rs has 2). `play` fires when a play
+    /// waits for this lookup, a Prefetch:
+    /// - still waiting for a slot, it goes on as the play lookup at normal
+    ///   priority, keeping its place in the queue for a slot;
+    /// - already running, a normal-priority lookup races it (`race`)
+    ///   without waiting for a slot, as the Prefetch holds one. So a race
+    ///   can make 3 lookups run at once.
+    pub async fn look_up_in_slot(
+        &self,
+        video_id: &str,
+        priority: Priority,
+        slots: &tokio::sync::Semaphore,
+        mut play: Option<tokio::sync::oneshot::Receiver<()>>,
+        mut progress: impl FnMut(Progress),
+    ) -> Finished {
+        let mut priority = priority;
+        let _slot = {
+            let mut acquire = std::pin::pin!(slots.acquire());
+            loop {
+                tokio::select! {
+                    slot = &mut acquire => break slot,
+                    () = fired(&mut play) => {
+                        priority = Priority::Normal;
+                        progress(Progress::PlayTookThePlace);
+                    }
+                }
+            }
+        };
+        progress(Progress::Started(priority));
+        let started = std::time::Instant::now();
+        let mut lookup = std::pin::pin!(self.look_up(video_id, priority));
+        tokio::select! {
+            outcome = &mut lookup => {
+                Finished { outcome, secs: started.elapsed().as_secs_f32(), raced: false }
+            }
+            () = fired(&mut play) => {
+                progress(Progress::Raced(started.elapsed().as_secs_f32()));
+                let raced = std::time::Instant::now();
+                let outcome = self.race(video_id, lookup).await;
+                let from = if outcome.priority == Priority::Normal { raced } else { started };
+                Finished { outcome, secs: from.elapsed().as_secs_f32(), raced: true }
+            }
+        }
+    }
+
+    /// The `-J` JSON of one lookup, asking `LOOKUP_CLIENTS` or yt-dlp's
+    /// default clients, in the helper or else the folder build.
+    async fn lookup_json(
+        &self,
+        video_id: &str,
+        priority: Priority,
+        lookup_clients: bool,
+    ) -> (Via, Option<String>, Result<String>) {
+        let reason = match self.helper().await {
+            Ok(helper) => {
+                let clients = lookup_clients.then(|| {
+                    LOOKUP_CLIENTS.strip_prefix("youtube:player_client=").unwrap_or(LOOKUP_CLIENTS)
+                });
+                let request = helper.lookup(video_id, priority == Priority::Low, clients);
+                match request.answer().await {
+                    Ok(json) => return (Via::Helper, None, Ok(json)),
+                    Err(HelperError::Lookup(e)) => return (Via::Helper, None, Err(anyhow::anyhow!(e))),
+                    Err(HelperError::Gone(reason)) => reason,
+                }
+            }
+            Err(reason) => reason,
+        };
+        let fallback = (self.helper.is_some() && !self.state.reason_logged.swap(true, Ordering::Relaxed))
+            .then_some(reason);
+        let args = if lookup_clients { resolve_args(video_id) } else { default_client_args(video_id) };
+        (Via::Folder, fallback, self.run(&args, priority).await)
     }
 }
 
-/// yt-dlp arguments for one Video's lookup. `--no-check-formats`: kinetube
+/// Resolves once `rx` gets its signal, and then never again. Never resolves
+/// without one, or once its sender is dropped.
+async fn fired(rx: &mut Option<tokio::sync::oneshot::Receiver<()>>) {
+    if let Some(r) = rx {
+        let got = r.await;
+        *rx = None;
+        if got.is_ok() {
+            return;
+        }
+    }
+    std::future::pending().await
+}
+
+/// The API clients a Stream lookup asks, as a yt-dlp `--extractor-args`
+/// value. `web_embedded` gives the H.264 HLS Watch Streams and `tv_samsung`
+/// gives format 18 and the Listen audio, so one lookup covers both Modes.
+/// yt-dlp's default clients cost 0.2–0.3 s more and add nothing kinetube uses.
+pub const LOOKUP_CLIENTS: &str = "youtube:player_client=web_embedded,tv_samsung";
+
+/// yt-dlp arguments for one Video's lookup, asking only `LOOKUP_CLIENTS`.
+pub fn resolve_args(video_id: &str) -> Vec<String> {
+    let mut args = default_client_args(video_id);
+    args.splice(0..0, ["--extractor-args".to_string(), LOOKUP_CLIENTS.to_string()]);
+    args
+}
+
+/// `resolve_args` without the client argument: yt-dlp asks its default
+/// clients. The retry when `is_embed_disabled`.
+pub fn default_client_args(video_id: &str) -> Vec<String> {
+    let mut args = vec!["-J".to_string()];
+    args.extend(LOOKUP_OPTIONS.iter().map(|o| o.to_string()));
+    args.push(format!("https://www.youtube.com/watch?v={video_id}"));
+    args
+}
+
+/// yt-dlp options of every Stream lookup, on the folder build and in the
+/// helper (which gets them as arguments). `--no-check-formats`: kinetube
 /// chooses the Streams itself (`parse_resolved`), and yt-dlp's format test
 /// waits 2 s and downloads part of a Stream on every lookup.
-pub fn resolve_args(video_id: &str) -> Vec<String> {
-    vec![
-        "-J".into(),
-        "--no-playlist".into(),
-        "--no-check-formats".into(),
-        format!("https://www.youtube.com/watch?v={video_id}"),
-    ]
+pub const LOOKUP_OPTIONS: &[&str] = &["--no-playlist", "--no-check-formats"];
+
+/// Whether a lookup's error says YouTube refused `web_embedded` because the
+/// Video has embedding turned off. yt-dlp reports it as
+/// "Video unavailable. Playback on other websites has been disabled by the
+/// video owner" (seen on MeJVWBSsPAY). Such a lookup runs once more with
+/// `default_client_args`.
+pub fn is_embed_disabled(error: &str) -> bool {
+    error.contains("Playback on other websites has been disabled")
 }
 
-#[derive(Clone, Copy)]
-enum Priority {
+/// CPU priority of a lookup. A Prefetch runs at `Low` (nice 10).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Priority {
     Normal,
     Low,
 }
+
+/// yt-dlp's cache of preprocessed player JS, which the helper turns on:
+/// `$XDG_CACHE_HOME/yt-dlp/challenge-solver`, or under ~/.cache.
+pub fn player_cache_dir() -> std::path::PathBuf {
+    let base = std::env::var_os("XDG_CACHE_HOME")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".cache"));
+    base.join("yt-dlp").join("challenge-solver")
+}
+
+/// Delete every cached player in `dir` except the newest. Each is ~4 MB and
+/// yt-dlp never deletes them; a new one comes with every YouTube player
+/// release. yt-dlp's other files there (its solver scripts) are left alone,
+/// and so is a missing or empty folder.
+pub fn keep_newest_cached_player(dir: &std::path::Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    let mut files: Vec<_> = entries
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_name().to_string_lossy().starts_with(CACHED_PLAYER_PREFIX))
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
+        .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
+        .collect();
+    files.sort();
+    files.pop();
+    for (_, path) in files {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+/// How yt-dlp names a cached player: its cache key `player:<url>`, quoted
+/// with `%` turned into `,` (`Cache._get_cache_fn`).
+const CACHED_PLAYER_PREFIX: &str = "player,3A";
 
 /// PATH for yt-dlp, with ~/.local/bin added so it finds deno even when kinetube
 /// starts outside a login shell (a launcher, a desktop shortcut).

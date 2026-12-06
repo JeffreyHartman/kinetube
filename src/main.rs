@@ -12,7 +12,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::task::Poll;
 use std::time::Duration;
-use tokio::sync::{Semaphore, mpsc};
+use tokio::sync::{Semaphore, mpsc, oneshot};
 use kinetube::app::{App, Effect, Key, LogKind, Msg, PlayerId, Saved, TICK_MS};
 use kinetube::look::Look;
 use kinetube::saved;
@@ -20,7 +20,7 @@ use kinetube::domain::{Play, QueueEntry, Tv};
 use kinetube::tv::TvPlayer;
 use kinetube::player::{self, Backend, Ipc, Status};
 use kinetube::ui::{self, View};
-use kinetube::ytdlp::YtDlp;
+use kinetube::ytdlp::{Priority, Progress, YtDlp};
 
 struct Runtime {
     tx: mpsc::UnboundedSender<Msg>,
@@ -30,11 +30,20 @@ struct Runtime {
     backend: Arc<Backend>,
     /// yt-dlp lookups are CPU-heavy (~7 s of CPU each on a dual-core Intel laptop).
     resolve_slots: Arc<Semaphore>,
-    /// The running Prefetch. Aborting its task drops the yt-dlp child, and
-    /// `kill_on_drop` kills it.
-    prefetch: Option<(String, tokio::task::AbortHandle)>,
+    /// The running Prefetch. Aborting its task drops its lookup: the helper
+    /// gets a cancel and kills its child, or `kill_on_drop` kills the folder
+    /// build. A play that waits for it sends on `play_waits`.
+    prefetch: Option<RunningPrefetch>,
     /// Each Player's task, which runs the commands sent here in order.
     players: HashMap<PlayerId, mpsc::UnboundedSender<Effect>>,
+}
+
+struct RunningPrefetch {
+    id: String,
+    task: tokio::task::AbortHandle,
+    /// Tells the Prefetch's task that a play waits for it (see
+    /// `spawn_resolve`). Taken by the first play that waits for it.
+    play_waits: Option<oneshot::Sender<()>>,
 }
 
 #[tokio::main]
@@ -90,6 +99,26 @@ async fn run(
     };
     report(&tx, LogKind::Info, format!("kinetube started, Players open in {player_name}"));
     report(&tx, LogKind::Info, format!("images: {:?}", picker.protocol_type()));
+    tokio::spawn({
+        let (y, tx) = (rt.ytdlp.clone(), tx.clone());
+        let started = std::time::Instant::now();
+        async move {
+            let secs = || started.elapsed().as_secs_f32();
+            match y.start_helper().await {
+                Ok(v) => report(&tx, LogKind::Info, format!("lookup helper ready in {:.1}s, yt-dlp {v}", secs())),
+                Err(why) => report(&tx, LogKind::Warn, format!("lookup helper unavailable, lookups use yt-dlp: {why}")),
+            }
+            // Cookie reads go to the debug log file only, unless one fails.
+            let Some(mut notes) = y.helper_notes().await else { return };
+            while let Some(note) = notes.recv().await {
+                if note.warn {
+                    report(&tx, LogKind::Warn, note.text);
+                } else {
+                    log(&note.text);
+                }
+            }
+        }
+    });
     for e in effects {
         rt.perform(e);
     }
@@ -147,6 +176,9 @@ async fn run(
             match input {
                 Input::Msg(msg) => {
                     dirty |= msg != Msg::Tick;
+                    if let Msg::Resolved { id, .. } = &msg {
+                        rt.prefetch.take_if(|p| &p.id == id);
+                    }
                     for e in app.update(msg) {
                         rt.perform(e);
                     }
@@ -217,21 +249,43 @@ fn socket_path(player: PlayerId) -> PathBuf {
 }
 
 impl Runtime {
-    fn spawn_resolve(&self, id: String, prefetch: bool) -> tokio::task::JoinHandle<()> {
+    /// Run one Stream lookup in a task that sends back one `Msg::Resolved`.
+    /// A Prefetch (`play_waits` given) learns there when a play waits for
+    /// it (`YtDlp::look_up_in_slot`): still waiting for a slot, it becomes
+    /// the play lookup; running, a normal-priority lookup races it.
+    fn spawn_resolve(&self, id: String, play_waits: Option<oneshot::Receiver<()>>) -> tokio::task::JoinHandle<()> {
         let (y, slots, tx) = (self.ytdlp.clone(), self.resolve_slots.clone(), self.tx.clone());
         tokio::spawn(async move {
-            let _permit = slots.acquire().await;
-            let started = std::time::Instant::now();
-            let what = if prefetch { "prefetch" } else { "resolve" };
-            report(&tx, LogKind::Info, format!("{what} {id}: yt-dlp lookup"));
-            let result = if prefetch { y.prefetch(&id).await } else { y.resolve(&id).await };
-            let result = result.map_err(|e| e.to_string());
-            let secs = started.elapsed().as_secs_f32();
-            match &result {
-                Ok(_) => report(&tx, LogKind::Ok, format!("{what} {id}: ok in {secs:.1}s")),
-                Err(e) => report(&tx, LogKind::Err, format!("{what} {id}: failed in {secs:.1}s: {e}")),
+            let priority = if play_waits.is_some() { Priority::Low } else { Priority::Normal };
+            let label = |p| if p == Priority::Low { "prefetch" } else { "resolve" };
+            let finished = y
+                .look_up_in_slot(&id, priority, &slots, play_waits, |progress| match progress {
+                    Progress::Started(p) => report(&tx, LogKind::Info, format!("{} {id}: lookup", label(p))),
+                    Progress::PlayTookThePlace => report(&tx, LogKind::Info, format!(
+                        "resolve {id}: play waits for the prefetch, which waits for a slot, so it becomes the play lookup"
+                    )),
+                    Progress::Raced(ran) => report(&tx, LogKind::Info, format!(
+                        "resolve {id}: play lookup races the prefetch, which has run {ran:.1}s"
+                    )),
+                })
+                .await;
+            let (outcome, secs, raced) = (finished.outcome, finished.secs, finished.raced);
+            if let Some(why) = &outcome.no_helper_reason {
+                report(&tx, LogKind::Warn, format!("lookup helper unavailable, lookups use yt-dlp: {why}"));
             }
-            let _ = tx.send(Msg::Resolved { id, result });
+            let via = outcome.via;
+            let result = outcome.result.map_err(|e| e.to_string());
+            let what = if raced { "race" } else { label(outcome.priority) };
+            let won = match (raced, outcome.priority) {
+                (false, _) => "",
+                (true, Priority::Normal) => ", play lookup won, prefetch cancelled",
+                (true, Priority::Low) => ", prefetch won, play lookup cancelled",
+            };
+            match &result {
+                Ok(_) => report(&tx, LogKind::Ok, format!("{what} {id}: {via} ok in {secs:.1}s{won}")),
+                Err(e) => report(&tx, LogKind::Err, format!("{what} {id}: {via} failed in {secs:.1}s{won}: {e}")),
+            }
+            let _ = tx.send(Msg::Resolved { id: id.clone(), result });
         })
     }
 
@@ -265,20 +319,29 @@ impl Runtime {
                 });
             }
             Effect::Resolve(id) => {
-                self.spawn_resolve(id, false);
+                // A play waits for the Prefetch of this Video: tell its
+                // task, which sends the one `Msg::Resolved`. If
+                // that task has just ended, its answer is on its way.
+                match self.prefetch.as_mut().filter(|p| p.id == id) {
+                    Some(p) => {
+                        if let Some(play_waits) = p.play_waits.take() {
+                            let _ = play_waits.send(());
+                        }
+                    }
+                    None => {
+                        self.spawn_resolve(id, None);
+                    }
+                }
             }
             Effect::Prefetch(id) => {
-                let task = self.spawn_resolve(id.clone(), true);
-                self.prefetch = Some((id, task.abort_handle()));
+                let (play_waits, wait) = oneshot::channel();
+                let task = self.spawn_resolve(id.clone(), Some(wait));
+                self.prefetch = Some(RunningPrefetch { id, task: task.abort_handle(), play_waits: Some(play_waits) });
             }
             Effect::CancelPrefetch(id) => {
-                if let Some((running, task)) = self.prefetch.take() {
-                    if running == id {
-                        task.abort();
-                        report(&tx, LogKind::Warn, format!("prefetch {id}: cancelled"));
-                    } else {
-                        self.prefetch = Some((running, task));
-                    }
+                if let Some(p) = self.prefetch.take_if(|p| p.id == id) {
+                    p.task.abort();
+                    report(&tx, LogKind::Warn, format!("prefetch {id}: cancelled"));
                 }
             }
             Effect::FetchDetails(id) => {

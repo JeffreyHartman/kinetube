@@ -1,5 +1,6 @@
 pub mod domain;
 pub mod ytdlp;
+pub mod helper;
 pub mod player;
 pub mod app;
 pub mod thumbs;

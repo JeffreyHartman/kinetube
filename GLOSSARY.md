@@ -20,7 +20,11 @@
 
 **Stream**: the playable address of a Video in one Mode. A Stream expires after a few hours.
 
-**Prefetch**: looking up a Video's Streams before play is pressed, so playback starts without waiting. A Prefetch starts once the cursor rests on a Video. It is cancelled when the cursor rests on another Video, unless a play is waiting for it or the Video is in the Queue. When no lookup runs, every Queue entry without a fresh Stream is Prefetched too, one at a time, from the row that plays downwards and then the rows above it. Only one Prefetch runs at a time.
+**Prefetch**: looking up a Video's Streams before play is pressed, so playback starts without waiting. A Prefetch starts once the cursor rests on a Video. It is cancelled when the cursor rests on another Video, unless a play is waiting for it or the Video is in the Queue. When no lookup runs, every Queue entry without a fresh Stream is Prefetched too, one at a time, from the row that plays downwards and then the rows above it. Only one Prefetch runs at a time. A Prefetch runs at low CPU priority, so a play that waits for a running one starts a Race.
+
+**Race**: a play lookup started beside a running Prefetch of the same Video, at normal priority, because the play waits for it. The first successful answer plays, and the other lookup is cancelled. A play that waits for a Prefetch still waiting its turn takes its place instead, at normal priority.
+
+**Lookup helper**: the process that runs Stream lookups for the whole kinetube run, with yt-dlp already loaded and the cookies already read. When it can't start, exits, or one of its lookups dies or hangs, lookups use the separate yt-dlp (the folder build) for the rest of the run. Feeds always use the folder build.
 
 **Player**: one video player that kinetube controls: a window on this computer, or a TV. There can be several. A Player plays one Video at a time and keeps no list of its own. Closing a Player loses nothing.
 

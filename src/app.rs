@@ -420,6 +420,9 @@ pub struct App {
     failed: HashMap<String, String>,
     in_flight: HashSet<String>,
     prefetching: Option<String>,
+    /// Whether a play has asked for the running Prefetch's Video, so the
+    /// runtime races (or replaces) it. Cleared with `prefetching`.
+    prefetch_raced: bool,
     /// Details from the watch page. `Err` falls back to the Stream lookup's.
     fetched_details: HashMap<String, Result<Details, String>>,
     details_in_flight: HashSet<String>,
@@ -502,6 +505,7 @@ impl App {
             failed: HashMap::new(),
             in_flight: HashSet::new(),
             prefetching: None,
+            prefetch_raced: false,
             fetched_details: HashMap::new(),
             details_in_flight: HashSet::new(),
             pending_now: vec![],
@@ -1182,6 +1186,7 @@ impl App {
         }
         let id = self.prefetching.take()?;
         self.in_flight.remove(&id);
+        self.prefetch_raced = false;
         Some(Effect::CancelPrefetch(id))
     }
 
@@ -1216,14 +1221,25 @@ impl App {
         self.lookup(id)
     }
 
+    /// Look up a Video a play waits for. A running Prefetch of it is at
+    /// nice 10, so a normal-priority lookup races it once (ADR 0006); the
+    /// runtime sends back one `Msg::Resolved` for both.
     fn lookup(&mut self, id: String) -> Vec<Effect> {
-        if self.in_flight.insert(id.clone()) { vec![Effect::Resolve(id)] } else { vec![] }
+        if self.in_flight.insert(id.clone()) {
+            return vec![Effect::Resolve(id)];
+        }
+        if self.prefetching.as_ref() == Some(&id) && !self.prefetch_raced {
+            self.prefetch_raced = true;
+            return vec![Effect::Resolve(id)];
+        }
+        vec![]
     }
 
     fn on_resolved(&mut self, id: String, result: Result<Resolved, String>) -> Vec<Effect> {
         self.in_flight.remove(&id);
         if self.prefetching.as_deref() == Some(id.as_str()) {
             self.prefetching = None;
+            self.prefetch_raced = false;
         }
         let queue_waited = self.queue_waits_for.as_deref() == Some(id.as_str());
         match result {
