@@ -1,5 +1,5 @@
 use kinetube::domain::Feed;
-use kinetube::ytdlp::{feed_target, parse_feed, resolve_args};
+use kinetube::ytdlp::{LOOKUP_CLIENTS, YtDlp, feed_target, parse_feed, resolve_args};
 
 fn fixture(name: &str) -> String {
     std::fs::read_to_string(format!("tests/fixtures/{name}")).unwrap()
@@ -67,4 +67,68 @@ fn a_lookup_skips_ytdlps_format_test() {
     let args = resolve_args("abc123");
     assert!(args.contains(&"--no-check-formats".to_string()), "{args:?}");
     assert_eq!(args.last().map(String::as_str), Some("https://www.youtube.com/watch?v=abc123"));
+}
+
+#[test]
+fn a_lookup_asks_only_the_web_embedded_and_tv_samsung_clients() {
+    // web_embedded gives the H.264 HLS Watch Streams, tv_samsung format 18
+    // and the Listen audio; asking no other client saves 0.2–0.3 s.
+    let args = resolve_args("abc123");
+    let at = args.iter().position(|a| a == "--extractor-args").expect("no --extractor-args");
+    assert_eq!(args[at + 1], "youtube:player_client=web_embedded,tv_samsung");
+}
+
+/// A fake yt-dlp: it writes each run's arguments to `calls`, then fails
+/// with `error` on stderr when asked the lookup clients, and otherwise
+/// prints a real lookup's JSON.
+fn fake_ytdlp(dir: &std::path::Path, error: &str) -> YtDlp {
+    let bin = dir.join("yt-dlp");
+    let script = format!(
+        "#!/bin/sh\n\
+         echo \"$*\" >> '{calls}'\n\
+         case \"$*\" in *web_embedded*) echo '{error}' >&2; exit 1;; esac\n\
+         cat '{json}'\n",
+        calls = dir.join("calls").display(),
+        json = std::fs::canonicalize("tests/fixtures/video_full.json").unwrap().display(),
+    );
+    std::fs::write(&bin, script).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    YtDlp { bin, browser: "safari".into() }
+}
+
+fn calls(dir: &std::path::Path) -> Vec<String> {
+    std::fs::read_to_string(dir.join("calls")).unwrap().lines().map(String::from).collect()
+}
+
+const EMBED_DISABLED: &str = "ERROR: [youtube] MeJVWBSsPAY: Video unavailable. \
+    Playback on other websites has been disabled by the video owner";
+
+#[tokio::test]
+async fn an_embed_disabled_video_is_looked_up_once_more_with_the_default_clients() {
+    let dir = tempfile::tempdir().unwrap();
+    let y = fake_ytdlp(dir.path(), EMBED_DISABLED);
+    let resolved = y.resolve("MeJVWBSsPAY").await.unwrap();
+    assert!(!resolved.watch.is_empty());
+    let calls = calls(dir.path());
+    assert_eq!(calls.len(), 2, "{calls:?}");
+    assert!(calls[0].contains(LOOKUP_CLIENTS), "{calls:?}");
+    assert!(!calls[1].contains("--extractor-args"), "{calls:?}");
+}
+
+#[tokio::test]
+async fn a_prefetch_retries_an_embed_disabled_video_too() {
+    let dir = tempfile::tempdir().unwrap();
+    let y = fake_ytdlp(dir.path(), EMBED_DISABLED);
+    assert!(y.prefetch("MeJVWBSsPAY").await.is_ok());
+    assert_eq!(calls(dir.path()).len(), 2);
+}
+
+#[tokio::test]
+async fn any_other_lookup_error_is_not_retried() {
+    let dir = tempfile::tempdir().unwrap();
+    let y = fake_ytdlp(dir.path(), "ERROR: [youtube] abc123: Video unavailable. This video is private");
+    let err = y.resolve("abc123").await.unwrap_err();
+    assert!(err.to_string().contains("This video is private"), "{err:#}");
+    assert_eq!(calls(dir.path()).len(), 1);
 }

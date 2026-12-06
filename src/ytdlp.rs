@@ -278,21 +278,50 @@ impl YtDlp {
     }
 
     async fn resolve_at(&self, video_id: &str, priority: Priority) -> Result<crate::domain::Resolved> {
-        let json = self.run(&resolve_args(video_id), priority).await?;
+        let json = match self.run(&resolve_args(video_id), priority).await {
+            Err(e) if is_embed_disabled(&e.to_string()) => {
+                self.run(&default_client_args(video_id), priority).await?
+            }
+            other => other?,
+        };
         parse_resolved(&json)
     }
 }
 
-/// yt-dlp arguments for one Video's lookup. `--no-check-formats`: kinetube
-/// chooses the Streams itself (`parse_resolved`), and yt-dlp's format test
-/// waits 2 s and downloads part of a Stream on every lookup.
+/// The API clients a Stream lookup asks, as a yt-dlp `--extractor-args`
+/// value. `web_embedded` gives the H.264 HLS Watch Streams and `tv_samsung`
+/// gives format 18 and the Listen audio, so one lookup covers both Modes.
+/// yt-dlp's default clients cost 0.2–0.3 s more and add nothing kinetube uses.
+pub const LOOKUP_CLIENTS: &str = "youtube:player_client=web_embedded,tv_samsung";
+
+/// yt-dlp arguments for one Video's lookup, asking only `LOOKUP_CLIENTS`.
+/// `--no-check-formats`: kinetube chooses the Streams itself
+/// (`parse_resolved`), and yt-dlp's format test waits 2 s and downloads part
+/// of a Stream on every lookup.
 pub fn resolve_args(video_id: &str) -> Vec<String> {
+    let mut args = default_client_args(video_id);
+    args.splice(0..0, ["--extractor-args".to_string(), LOOKUP_CLIENTS.to_string()]);
+    args
+}
+
+/// `resolve_args` without the client argument: yt-dlp asks its default
+/// clients. The retry when `is_embed_disabled`.
+pub fn default_client_args(video_id: &str) -> Vec<String> {
     vec![
         "-J".into(),
         "--no-playlist".into(),
         "--no-check-formats".into(),
         format!("https://www.youtube.com/watch?v={video_id}"),
     ]
+}
+
+/// Whether a lookup's error says YouTube refused `web_embedded` because the
+/// Video has embedding turned off. yt-dlp reports it as
+/// "Video unavailable. Playback on other websites has been disabled by the
+/// video owner" (seen on MeJVWBSsPAY). Such a lookup runs once more with
+/// `default_client_args`.
+pub fn is_embed_disabled(error: &str) -> bool {
+    error.contains("Playback on other websites has been disabled")
 }
 
 #[derive(Clone, Copy)]
