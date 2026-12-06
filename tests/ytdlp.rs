@@ -1,5 +1,5 @@
 use kinetube::domain::Feed;
-use kinetube::ytdlp::{LOOKUP_CLIENTS, YtDlp, feed_target, parse_feed, resolve_args};
+use kinetube::ytdlp::{LOOKUP_CLIENTS, YtDlp, feed_target, keep_newest_cached_player, parse_feed, resolve_args};
 
 fn fixture(name: &str) -> String {
     std::fs::read_to_string(format!("tests/fixtures/{name}")).unwrap()
@@ -131,4 +131,41 @@ async fn any_other_lookup_error_is_not_retried() {
     let err = y.resolve("abc123").await.unwrap_err();
     assert!(err.to_string().contains("This video is private"), "{err:#}");
     assert_eq!(calls(dir.path()).len(), 1);
+}
+
+/// A cached player file in yt-dlp's `challenge-solver` folder, `age_secs` old.
+fn cached_player(dir: &std::path::Path, name: &str, age_secs: u64) {
+    let path = dir.join(name);
+    std::fs::write(&path, "{}").unwrap();
+    let modified = std::time::SystemTime::now() - std::time::Duration::from_secs(age_secs);
+    std::fs::File::options().write(true).open(&path).unwrap().set_modified(modified).unwrap();
+}
+
+fn files_in(dir: &std::path::Path) -> Vec<String> {
+    let mut names: Vec<_> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    names
+}
+
+#[test]
+fn only_the_newest_cached_player_is_kept() {
+    let dir = tempfile::tempdir().unwrap();
+    cached_player(dir.path(), "player,3Aold.js.json", 3 * 86400);
+    cached_player(dir.path(), "player,3Anewest.js.json", 60);
+    cached_player(dir.path(), "player,3Amiddle.js.json", 86400);
+    keep_newest_cached_player(dir.path());
+    assert_eq!(files_in(dir.path()), ["player,3Anewest.js.json"]);
+}
+
+#[test]
+fn an_empty_or_missing_player_cache_is_left_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    keep_newest_cached_player(dir.path());
+    assert!(files_in(dir.path()).is_empty());
+    let missing = dir.path().join("challenge-solver");
+    keep_newest_cached_player(&missing);
+    assert!(!missing.exists());
 }
