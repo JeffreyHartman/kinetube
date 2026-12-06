@@ -24,4 +24,4 @@ The Player receives a direct Stream URL and runs with `ytdl=no`. Prefetch starts
 - Watch quality tops out at YouTube's combined HLS streams, which reach 1080p. That's enough for the target screens.
 - Streams expire after about 6 hours. The app looks up a Stream again after 4 hours. Queue entries are Prefetched one at a time whenever no lookup runs, and again once their Stream is 4 hours old, so the Queue rarely waits for a lookup.
 - yt-dlp stays the only code that gets Streams. When YouTube changes, update yt-dlp, not kinetube. Details now come from the watch page; see 0003.
-- On macOS, yt-dlp must be the folder build (`yt-dlp_macos.zip`). The single-file build unpacks itself into a new temp folder on every run, and XProtect rescans it each time, which adds about 30 seconds per call.
+- On macOS, yt-dlp must be the folder build (`yt-dlp_macos.zip`). The single-file build unpacks itself into a new temp folder on every run, and XProtect rescans it each time, which adds about 30 seconds per call. Stream lookups now go through a helper on a Python venv first, and fall back to the folder build; see 0006.
