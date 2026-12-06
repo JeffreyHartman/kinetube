@@ -31,10 +31,52 @@ def main():
         "--simulate", "--quiet", "--no-color",
     ]).ydl_opts
     opts["logger"] = Quiet()
+    reuse_preprocessed_player()
     ydl = yt_dlp.YoutubeDL(opts)
     ydl.cookiejar  # read the cookies now, once, not in every child
     send({"ready": True, "yt_dlp": yt_dlp.version.__version__})
     serve(ydl)
+
+
+def reuse_preprocessed_player():
+    """Cache the player JS that deno has preprocessed, so the next lookup
+    skips parsing it again (~1 s). yt-dlp ships this off because it never
+    deletes the ~4 MB files; kine keeps only the newest at helper start.
+
+    Also logs how long each lookup spends on the JS challenge to kine's
+    debug log file, to show what the cache saves.
+    """
+    try:
+        from yt_dlp.extractor.youtube.jsc._builtin.ejs import EJSBaseJCP
+    except ImportError:  # moved in a newer yt-dlp: look up without it
+        return
+
+    EJSBaseJCP._ENABLE_PREPROCESSED_PLAYER_CACHE = True
+    solve = EJSBaseJCP._real_bulk_solve
+
+    def timed(self, requests):
+        started = time.monotonic()
+        try:
+            yield from solve(self, requests)
+        finally:
+            log(f"helper {VIDEO}: JS challenge {time.monotonic() - started:.2f}s")
+
+    EJSBaseJCP._real_bulk_solve = timed
+
+
+VIDEO = "?"  # the Video ID a lookup child is looking up
+
+
+def log(line):
+    """Append one line to kine's debug log file, in its format."""
+    cache = os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache")
+    now = time.time() % 86400
+    stamp = f"{int(now // 3600):02}:{int(now % 3600 // 60):02}:{now % 60:06.3f}Z"
+    try:
+        with open(os.path.join(cache, "kinetube", "kinetube.log"), "a") as f:
+            f.write(f"{stamp} {line}\n")
+    except OSError:
+        pass
 
 
 class Quiet:
@@ -214,6 +256,8 @@ def child(ydl, msg, w):
                 **ydl.params.get("extractor_args", {}),
                 "youtube": {"player_client": msg["clients"].split(",")},
             }
+        global VIDEO
+        VIDEO = msg["video"]
         url = f"https://www.youtube.com/watch?v={msg['video']}"
         info = ydl.extract_info(url, download=False)
         out = b"ok\n" + json.dumps(ydl.sanitize_info(info)).encode()
