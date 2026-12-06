@@ -146,6 +146,7 @@ async fn transport_commands() {
 }
 
 /// Stopping acts like the Video ended: paused on its last frame, window open.
+/// The seek is exact, so an HLS Stream reaches its end (ADR 0001).
 #[tokio::test]
 async fn stop_pauses_at_the_end_of_the_video() {
     let mpv = fake_mpv(HashMap::new());
@@ -153,7 +154,7 @@ async fn stop_pauses_at_the_end_of_the_video() {
     let got = mpv.received.lock().unwrap().clone();
     assert_eq!(
         got,
-        vec![json!(["set_property", "pause", true]), json!(["seek", 100, "absolute-percent"])]
+        vec![json!(["set_property", "pause", true]), json!(["seek", 100, "absolute-percent+exact"])]
     );
 }
 
