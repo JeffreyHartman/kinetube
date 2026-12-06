@@ -88,3 +88,5 @@ The five default labels: `needs-triage`, `needs-info`, `ready-for-agent`, `ready
 ### Domain docs
 
 Single-context: `GLOSSARY.md` and `docs/adr/` at the repo root. See `docs/agents/domain.md`.
+
+ADRs and glossary edits from a grilling session go straight to `main`, or onto the spec's integration branch when the spec has one. A branch always carries the code its docs describe.
