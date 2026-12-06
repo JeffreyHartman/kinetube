@@ -12,6 +12,7 @@ const FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/video
 /// - `answer`: answers each lookup with the fixture JSON.
 /// - `exit`: exits on the first lookup without answering.
 /// - `hang`: never answers.
+/// - `race`: answers a normal-priority lookup and never a Prefetch.
 /// - `embed`: refuses a lookup that asks clients as embed-disabled, and
 ///   answers one with yt-dlp's default clients.
 const FAKE_HELPER: &str = r#"#!/usr/bin/env python3
@@ -31,7 +32,9 @@ for line in sys.stdin:
         print(json.dumps({"id": msg["id"], "error": "[youtube] MeJVWBSsPAY: Video unavailable. "
                           "Playback on other websites has been disabled by the video owner"}), flush=True)
         continue
-    if mode in ("answer", "embed"):
+    if mode == "race" and msg["prefetch"]:
+        continue
+    if mode in ("answer", "embed", "race"):
         body = open(fixture, "rb").read()
         sys.stdout.write(json.dumps({"id": msg["id"], "bytes": len(body)}) + "\n")
         sys.stdout.flush()
@@ -39,9 +42,16 @@ for line in sys.stdin:
         sys.stdout.buffer.flush()
 "#;
 
-/// A stand-in for the folder build: notes each run, prints the fixture.
+/// A stand-in for the folder build: notes each run, prints the fixture
+/// after 0.3 s. Once `slow_prefetch` is called, a run at nice 10 (a
+/// Prefetch) notes its pid and never finishes.
 const FAKE_YTDLP: &str = r#"#!/bin/sh
 echo run >> "$KINE_FAKE_RUNS"
+if [ -e "$KINE_FAKE_RUNS.slow-prefetch" ] && [ "$(ps -o nice= -p $$ | tr -d ' ')" != "0" ]; then
+    echo $$ > "$KINE_FAKE_RUNS.slow"
+    exec sleep 30
+fi
+sleep 0.3
 cat "$KINE_FAKE_FIXTURE"
 "#;
 
@@ -86,6 +96,11 @@ impl Fake {
             .lines()
             .map(|l| serde_json::from_str(l).unwrap())
             .collect()
+    }
+
+    /// Make the fake folder build hang on a Prefetch.
+    fn slow_prefetch(&self) {
+        std::fs::write(self.path("runs.slow-prefetch"), "").unwrap();
     }
 
     /// How many times the fake folder build ran.
@@ -176,6 +191,45 @@ async fn a_cancelled_prefetch_sends_a_cancel() {
     assert!(cancelled, "the helper got a cancel");
     assert_eq!(fake.received()[1], serde_json::json!({"cancel": got[0]["id"]}));
     assert_eq!(fake.folder_runs(), 0);
+}
+
+/// A play that waits for a running Prefetch races a normal-priority lookup
+/// against it. The first answer wins and the other lookup is cancelled.
+#[tokio::test]
+async fn in_a_race_the_first_answer_wins_and_the_other_lookup_is_cancelled() {
+    let fake = Fake::new();
+    let y = fake.ytdlp("race");
+    let prefetch = y.look_up("6vFeAxg0ixY", Priority::Low);
+    let outcome = y.race("6vFeAxg0ixY", prefetch).await;
+    assert_eq!(outcome.via, Via::Helper);
+    assert_eq!(outcome.priority, Priority::Normal, "the play lookup won");
+    assert_eq!(outcome.result.unwrap().watch[0].url, "https://stream.test/96-1");
+    assert!(wait_for(|| fake.received().len() == 3).await, "{:?}", fake.received());
+    let got = fake.received();
+    let prefetch = got.iter().find(|m| m["prefetch"] == true).expect("the Prefetch was asked");
+    assert!(got.iter().any(|m| m["prefetch"] == false), "the play lookup was asked");
+    assert_eq!(got[2], serde_json::json!({"cancel": prefetch["id"]}), "the Prefetch is cancelled");
+}
+
+#[tokio::test]
+async fn a_race_on_the_folder_build_kills_the_losing_process() {
+    let fake = Fake::new();
+    fake.slow_prefetch();
+    let y = fake.ytdlp_with(HelperCommand { program: fake.path("no-venv/bin/python"), args: vec![] });
+    let prefetch = y.look_up("6vFeAxg0ixY", Priority::Low);
+    let outcome = y.race("6vFeAxg0ixY", prefetch).await;
+    assert_eq!(outcome.via, Via::Folder);
+    assert_eq!(outcome.priority, Priority::Normal);
+    assert!(outcome.result.is_ok());
+    assert_eq!(fake.folder_runs(), 2);
+    let pid = std::fs::read_to_string(fake.path("runs.slow")).unwrap().trim().to_string();
+    let killed = wait_for(|| {
+        let stat = std::process::Command::new("ps").args(["-o", "stat=", "-p", &pid]).output().unwrap();
+        let stat = String::from_utf8_lossy(&stat.stdout);
+        stat.trim().is_empty() || stat.starts_with('Z')
+    })
+    .await;
+    assert!(killed, "the losing Prefetch's yt-dlp is killed");
 }
 
 /// Poll `done` for up to 5 s.

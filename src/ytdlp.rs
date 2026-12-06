@@ -247,6 +247,9 @@ impl std::fmt::Display for Via {
 /// A finished Stream lookup.
 pub struct Outcome {
     pub via: Via,
+    /// The priority of the lookup that gave this answer. In a race (see
+    /// `YtDlp::race`), which of the two won.
+    pub priority: Priority,
     /// Why the helper was not used, the first time a lookup falls back to
     /// the folder build (unless `start_helper` has told it already).
     pub fallback: Option<String>,
@@ -387,7 +390,19 @@ impl YtDlp {
             }
             first => first,
         };
-        Outcome { via, fallback, result: json.and_then(|j| parse_resolved(&j)) }
+        Outcome { via, priority, fallback, result: json.and_then(|j| parse_resolved(&j)) }
+    }
+
+    /// A play waits for `running`, a Prefetch of the same Video at nice 10:
+    /// race a normal-priority lookup against it (ADR 0006). The first answer
+    /// wins. The other future is dropped, which cancels its helper child or
+    /// kills its folder-build process.
+    pub async fn race(&self, video_id: &str, running: impl std::future::Future<Output = Outcome>) -> Outcome {
+        let play = self.look_up(video_id, Priority::Normal);
+        tokio::select! {
+            o = running => o,
+            o = play => o,
+        }
     }
 
     /// The `-J` JSON of one lookup, asking `LOOKUP_CLIENTS` or yt-dlp's
