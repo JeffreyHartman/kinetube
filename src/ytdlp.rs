@@ -304,7 +304,14 @@ impl YtDlp {
         let helper = self
             .state
             .started
-            .get_or_init(|| async { Helper::start(cmd, &child_path()).await.map(Arc::new) })
+            .get_or_init(|| async {
+                let helper = Helper::start(cmd, &child_path()).await.map(Arc::new);
+                // The helper caches players; the folder build does not.
+                if helper.is_ok() {
+                    let _ = tokio::task::spawn_blocking(|| keep_newest_cached_player(&player_cache_dir())).await;
+                }
+                helper
+            })
             .await
             .clone()?;
         match helper.gone() {
@@ -467,6 +474,33 @@ pub enum Priority {
 
 /// PATH for yt-dlp, with ~/.local/bin added so it finds deno even when kinetube
 /// starts outside a login shell (a launcher, a desktop shortcut).
+/// yt-dlp's cache of preprocessed player JS, which the helper turns on:
+/// `$XDG_CACHE_HOME/yt-dlp/challenge-solver`, or under ~/.cache.
+pub fn player_cache_dir() -> std::path::PathBuf {
+    let base = std::env::var_os("XDG_CACHE_HOME")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".cache"));
+    base.join("yt-dlp").join("challenge-solver")
+}
+
+/// Delete every cached player in `dir` except the newest. Each is ~4 MB and
+/// yt-dlp never deletes them; a new one comes with every YouTube player
+/// release. A missing or empty folder is left alone.
+pub fn keep_newest_cached_player(dir: &std::path::Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    let mut files: Vec<_> = entries
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
+        .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
+        .collect();
+    files.sort();
+    files.pop();
+    for (_, path) in files {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
 fn child_path() -> std::ffi::OsString {
     let mut dirs: Vec<std::path::PathBuf> = std::env::var_os("HOME")
         .map(|h| std::path::PathBuf::from(h).join(".local/bin"))
