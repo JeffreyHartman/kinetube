@@ -377,22 +377,32 @@ impl YtDlp {
 
     /// One Video's Stream lookup, saying which yt-dlp ran it. In the helper
     /// when it runs, else in the folder build. Dropping the future stops
-    /// the lookup on either path.
+    /// the lookup on either path. Both paths ask `LOOKUP_CLIENTS`, and an
+    /// embed-disabled Video runs once more with yt-dlp's default clients.
     pub async fn look_up(&self, video_id: &str, priority: Priority) -> Outcome {
-        let (via, fallback, json) = self.lookup_json(video_id, priority, None).await;
+        let (via, fallback, json) = match self.lookup_json(video_id, priority, true).await {
+            (_, told, Err(e)) if is_embed_disabled(&e.to_string()) => {
+                let (via, again, json) = self.lookup_json(video_id, priority, false).await;
+                (via, told.or(again), json)
+            }
+            first => first,
+        };
         Outcome { via, fallback, result: json.and_then(|j| parse_resolved(&j)) }
     }
 
-    /// The `-J` JSON of one lookup with the given `youtube:player_client`
-    /// value (`None`: yt-dlp's default clients), the same on both paths.
+    /// The `-J` JSON of one lookup, asking `LOOKUP_CLIENTS` or yt-dlp's
+    /// default clients, in the helper or else the folder build.
     async fn lookup_json(
         &self,
         video_id: &str,
         priority: Priority,
-        clients: Option<&str>,
+        lookup_clients: bool,
     ) -> (Via, Option<String>, Result<String>) {
         let reason = match self.helper().await {
             Ok(helper) => {
+                let clients = lookup_clients.then(|| {
+                    LOOKUP_CLIENTS.strip_prefix("youtube:player_client=").unwrap_or(LOOKUP_CLIENTS)
+                });
                 let request = helper.lookup(video_id, priority == Priority::Low, clients);
                 match request.answer().await {
                     Ok(json) => return (Via::Helper, None, Ok(json)),
@@ -407,25 +417,45 @@ impl YtDlp {
         };
         let fallback = (self.helper.is_some() && !self.state.told.swap(true, Ordering::Relaxed))
             .then_some(reason);
-        let mut args = resolve_args(video_id);
-        if let Some(c) = clients {
-            args.insert(0, format!("youtube:player_client={c}"));
-            args.insert(0, "--extractor-args".into());
-        }
+        let args = if lookup_clients { resolve_args(video_id) } else { default_client_args(video_id) };
         (Via::Folder, fallback, self.run(&args, priority).await)
     }
 }
 
-/// yt-dlp arguments for one Video's lookup. `--no-check-formats`: kinetube
-/// chooses the Streams itself (`parse_resolved`), and yt-dlp's format test
-/// waits 2 s and downloads part of a Stream on every lookup.
+/// The API clients a Stream lookup asks, as a yt-dlp `--extractor-args`
+/// value. `web_embedded` gives the H.264 HLS Watch Streams and `tv_samsung`
+/// gives format 18 and the Listen audio, so one lookup covers both Modes.
+/// yt-dlp's default clients cost 0.2–0.3 s more and add nothing kinetube uses.
+pub const LOOKUP_CLIENTS: &str = "youtube:player_client=web_embedded,tv_samsung";
+
+/// yt-dlp arguments for one Video's lookup, asking only `LOOKUP_CLIENTS`.
+/// `--no-check-formats`: kinetube chooses the Streams itself
+/// (`parse_resolved`), and yt-dlp's format test waits 2 s and downloads part
+/// of a Stream on every lookup.
 pub fn resolve_args(video_id: &str) -> Vec<String> {
+    let mut args = default_client_args(video_id);
+    args.splice(0..0, ["--extractor-args".to_string(), LOOKUP_CLIENTS.to_string()]);
+    args
+}
+
+/// `resolve_args` without the client argument: yt-dlp asks its default
+/// clients. The retry when `is_embed_disabled`.
+pub fn default_client_args(video_id: &str) -> Vec<String> {
     vec![
         "-J".into(),
         "--no-playlist".into(),
         "--no-check-formats".into(),
         format!("https://www.youtube.com/watch?v={video_id}"),
     ]
+}
+
+/// Whether a lookup's error says YouTube refused `web_embedded` because the
+/// Video has embedding turned off. yt-dlp reports it as
+/// "Video unavailable. Playback on other websites has been disabled by the
+/// video owner" (seen on MeJVWBSsPAY). Such a lookup runs once more with
+/// `default_client_args`.
+pub fn is_embed_disabled(error: &str) -> bool {
+    error.contains("Playback on other websites has been disabled")
 }
 
 /// CPU priority of a lookup. A Prefetch runs at `Low` (nice 10).

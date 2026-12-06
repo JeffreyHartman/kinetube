@@ -12,6 +12,8 @@ const FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/video
 /// - `answer`: answers each lookup with the fixture JSON.
 /// - `exit`: exits on the first lookup without answering.
 /// - `hang`: never answers.
+/// - `embed`: refuses a lookup that asks clients as embed-disabled, and
+///   answers one with yt-dlp's default clients.
 const FAKE_HELPER: &str = r#"#!/usr/bin/env python3
 import json, sys
 received, mode, fixture = sys.argv[1], sys.argv[2], sys.argv[3]
@@ -25,7 +27,11 @@ for line in sys.stdin:
     if mode == "exit":
         print("helper broke", file=sys.stderr, flush=True)
         sys.exit(1)
-    if mode == "answer":
+    if mode == "embed" and "clients" in msg:
+        print(json.dumps({"id": msg["id"], "error": "[youtube] MeJVWBSsPAY: Video unavailable. "
+                          "Playback on other websites has been disabled by the video owner"}), flush=True)
+        continue
+    if mode in ("answer", "embed"):
         body = open(fixture, "rb").read()
         sys.stdout.write(json.dumps({"id": msg["id"], "bytes": len(body)}) + "\n")
         sys.stdout.flush()
@@ -107,6 +113,20 @@ async fn a_lookup_through_the_helper_returns_the_parsed_streams() {
     assert_eq!(got.len(), 1);
     assert_eq!(got[0]["video"], "6vFeAxg0ixY");
     assert_eq!(got[0]["prefetch"], false);
+    assert_eq!(got[0]["clients"], "web_embedded,tv_samsung");
+}
+
+#[tokio::test]
+async fn an_embed_disabled_video_is_asked_once_more_with_the_default_clients() {
+    let fake = Fake::new();
+    let y = fake.ytdlp("embed");
+    let outcome = y.look_up("MeJVWBSsPAY", Priority::Normal).await;
+    assert_eq!(outcome.via, Via::Helper);
+    assert!(outcome.result.is_ok());
+    let got = fake.received();
+    assert_eq!(got.len(), 2);
+    assert!(got[1].get("clients").is_none(), "{got:?}");
+    assert_eq!(fake.folder_runs(), 0);
 }
 
 #[tokio::test]
