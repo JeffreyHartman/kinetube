@@ -9,33 +9,61 @@
 //! lookup    kine   → {"id": 7, "video": "<id>", "prefetch": false, "clients": "web_embedded,tv_samsung"}
 //! answer    helper → {"id": 7, "bytes": N} and then N bytes of `yt-dlp -J` JSON
 //!           helper → {"id": 7, "error": "<yt-dlp's error>"}
+//!           helper → {"id": 7, "died": "<why>"}  (the child ended without an answer)
 //! cancel    kine   → {"cancel": 7}      (no answer; the child is killed)
 //! note      helper → {"log": "<text>"} or {"warn": "<text>"}, for the debug log
 //! ```
 //!
-//! After each answered lookup the helper reads the browser cookies again in
-//! a forked child of its own, so the next lookup gets current ones and no
-//! lookup waits for the read. It notes each read. A failed read keeps the
-//! old cookies.
+//! After each lookup child ends, answered or cancelled, the helper reads the
+//! browser cookies again in a forked child of its own, so the next lookup
+//! gets current ones and no lookup waits for the read. It notes each read.
+//! A failed read keeps the old cookies. A lookup child notes how long its JS
+//! challenge took.
 //!
 //! `clients` is left out for yt-dlp's default clients. A Prefetch child runs
 //! at nice 10. Answers come in the order lookups finish, not the order they
-//! were asked.
+//! were asked. Every child dies with the helper, however the helper ends.
+//!
+//! The helper counts as gone for the rest of the run when it exits, when it
+//! is not ready within `HelperCommand::ready_timeout`, when a lookup child
+//! dies without an answer, or when a lookup has no answer within
+//! `HelperCommand::answer_timeout`. Lookups then use the folder build.
 
 use std::collections::HashMap;
 use std::ffi::OsString;
+use std::io::Write;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use std::time::Duration;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 use tokio::process::{Child, ChildStdout};
 use tokio::sync::{mpsc, oneshot};
 
-/// The program and arguments that start a helper.
+/// The program and arguments that start a helper, and how long to wait
+/// for it.
 #[derive(Debug, Clone)]
 pub struct HelperCommand {
     pub program: PathBuf,
     pub args: Vec<OsString>,
+    /// How long the helper may take to say it is ready.
+    pub ready_timeout: Duration,
+    /// How long a lookup may go without an answer.
+    pub answer_timeout: Duration,
+}
+
+impl HelperCommand {
+    /// A helper command with the usual waits: 20 s to be ready, 120 s for
+    /// an answer. A lookup takes 5–15 s, and 30 s or more while a Video
+    /// plays on a target Mac.
+    pub fn new(program: impl Into<PathBuf>, args: Vec<OsString>) -> HelperCommand {
+        HelperCommand {
+            program: program.into(),
+            args,
+            ready_timeout: Duration::from_secs(20),
+            answer_timeout: Duration::from_secs(120),
+        }
+    }
 }
 
 /// Why a lookup in the helper gave no JSON.
@@ -44,15 +72,12 @@ pub enum HelperError {
     /// yt-dlp failed in the child, with yt-dlp's error. The folder build
     /// would fail the same way.
     Lookup(String),
-    /// The helper is gone (exited, or its pipes broke), with the reason.
-    /// This and every later lookup should use the folder build.
+    /// The helper is gone, with the reason. This and every later lookup
+    /// should use the folder build.
     Gone(String),
-    /// `Helper::cancel` cancelled it.
-    Cancelled,
 }
 
 type Answer = Result<String, HelperError>;
-type Pending = Arc<Mutex<HashMap<u64, oneshot::Sender<Answer>>>>;
 
 /// Something the helper wants in the debug log file, such as a cookie
 /// read. `warn` is set when something failed.
@@ -62,22 +87,69 @@ pub struct Note {
     pub text: String,
 }
 
-/// A running helper. Dropping it kills the helper and its children close
-/// with it, as the helper exits when its stdin closes.
+/// What the helper's client and its requests share.
+struct Shared {
+    /// The helper's stdin. Lines are short and the helper reads at once,
+    /// so a plain write does not block. `None` once closed.
+    stdin: Mutex<Option<std::fs::File>>,
+    pending: Mutex<HashMap<u64, oneshot::Sender<Answer>>>,
+    gone: Mutex<Option<String>>,
+    answer_timeout: Duration,
+}
+
+impl Shared {
+    fn send(&self, msg: serde_json::Value) {
+        if let Some(stdin) = self.stdin.lock().unwrap().as_mut() {
+            let _ = stdin.write_all(format!("{msg}\n").as_bytes());
+        }
+    }
+
+    fn gone(&self) -> Option<String> {
+        self.gone.lock().unwrap().clone()
+    }
+
+    /// Give up on the helper for the rest of the run: every waiting lookup
+    /// gets `Gone`, and its stdin closes, so it kills its children and
+    /// exits. The first reason sticks.
+    fn give_up(&self, reason: String) {
+        let mut pending = self.pending.lock().unwrap();
+        let reason = self.gone.lock().unwrap().get_or_insert(reason).clone();
+        for (_, tx) in pending.drain() {
+            let _ = tx.send(Err(HelperError::Gone(reason.clone())));
+        }
+        drop(pending);
+        self.stdin.lock().unwrap().take();
+    }
+
+    fn cancel(&self, id: u64) {
+        if self.pending.lock().unwrap().remove(&id).is_some() {
+            self.send(serde_json::json!({"cancel": id}));
+        }
+    }
+}
+
+/// A running helper. Dropping it closes the helper's stdin, so it kills its
+/// children and exits, and then kills it.
 pub struct Helper {
     /// yt-dlp's version in the helper.
     pub version: String,
-    lines: mpsc::UnboundedSender<String>,
-    pending: Pending,
-    gone: Arc<Mutex<Option<String>>>,
+    shared: Arc<Shared>,
     next_id: AtomicU64,
     notes: Mutex<Option<mpsc::UnboundedReceiver<Note>>>,
     _child: Child,
 }
 
+impl Drop for Helper {
+    fn drop(&mut self) {
+        // `_child`'s kill_on_drop follows; the children die either way.
+        self.shared.stdin.lock().unwrap().take();
+    }
+}
+
 impl Helper {
     /// Start the helper and wait until it has imported yt-dlp and read the
-    /// cookies. Fails with the reason when it can't start.
+    /// cookies. Fails with the reason when it can't start or is not ready
+    /// in time.
     pub async fn start(cmd: &HelperCommand, path: &std::ffi::OsStr) -> Result<Helper, String> {
         if !cmd.program.exists() {
             return Err(format!("no helper Python at {}", cmd.program.display()));
@@ -91,46 +163,38 @@ impl Helper {
             .kill_on_drop(true)
             .spawn()
             .map_err(|e| format!("starting {}: {e}", cmd.program.display()))?;
-        let mut stdin = child.stdin.take().unwrap();
+        let stdin = child.stdin.take().unwrap().into_owned_fd().map_err(|e| format!("helper stdin: {e}"))?;
         let mut stdout = BufReader::new(child.stdout.take().unwrap());
         let stderr_tail = Arc::new(Mutex::new(Vec::<String>::new()));
         tokio::spawn(keep_stderr_tail(child.stderr.take().unwrap(), stderr_tail.clone()));
 
         let mut ready = String::new();
-        let read = stdout.read_line(&mut ready).await;
-        let version = match (read, serde_json::from_str::<serde_json::Value>(&ready)) {
-            (Ok(n), Ok(v)) if n > 0 && v["ready"] == true => {
-                v["yt_dlp"].as_str().unwrap_or("?").to_string()
+        let read = tokio::time::timeout(cmd.ready_timeout, stdout.read_line(&mut ready)).await;
+        let version = match read {
+            Err(_) => {
+                let _ = child.start_kill();
+                return Err(format!("the helper was not ready in {} s", cmd.ready_timeout.as_secs()));
             }
-            _ => {
-                // Give stderr a moment to arrive: it explains the exit.
-                let _ = tokio::time::timeout(std::time::Duration::from_secs(2), child.wait()).await;
-                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-                return Err(exit_reason(&stderr_tail, "the helper exited before it was ready"));
-            }
+            Ok(read) => match (read, serde_json::from_str::<serde_json::Value>(&ready)) {
+                (Ok(n), Ok(v)) if n > 0 && v["ready"] == true => v["yt_dlp"].as_str().unwrap_or("?").to_string(),
+                _ => {
+                    // Give stderr a moment to arrive: it explains the exit.
+                    let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    return Err(exit_reason(&stderr_tail, "the helper exited before it was ready"));
+                }
+            },
         };
 
-        let (lines, mut rx) = mpsc::unbounded_channel::<String>();
-        tokio::spawn(async move {
-            while let Some(line) = rx.recv().await {
-                if stdin.write_all(line.as_bytes()).await.is_err() || stdin.flush().await.is_err() {
-                    break;
-                }
-            }
+        let shared = Arc::new(Shared {
+            stdin: Mutex::new(Some(std::fs::File::from(stdin))),
+            pending: Mutex::default(),
+            gone: Mutex::default(),
+            answer_timeout: cmd.answer_timeout,
         });
-        let pending: Pending = Arc::default();
-        let gone = Arc::new(Mutex::new(None));
         let (notes_tx, notes) = mpsc::unbounded_channel();
-        tokio::spawn(read_answers(stdout, pending.clone(), gone.clone(), stderr_tail, notes_tx));
-        Ok(Helper {
-            version,
-            lines,
-            pending,
-            gone,
-            next_id: AtomicU64::new(1),
-            notes: Mutex::new(Some(notes)),
-            _child: child,
-        })
+        tokio::spawn(read_answers(stdout, shared.clone(), stderr_tail, notes_tx));
+        Ok(Helper { version, shared, next_id: AtomicU64::new(1), notes: Mutex::new(Some(notes)), _child: child })
     }
 
     /// The helper's notes, from its start on. Only the first call gets them.
@@ -140,7 +204,7 @@ impl Helper {
 
     /// Why the helper is gone, once it is.
     pub fn gone(&self) -> Option<String> {
-        self.gone.lock().unwrap().clone()
+        self.shared.gone()
     }
 
     /// Ask for one Video's `-J` JSON. `clients` is yt-dlp's
@@ -149,11 +213,10 @@ impl Helper {
     pub fn lookup(&self, video_id: &str, prefetch: bool, clients: Option<&str>) -> Request {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
-        // Insert under the lock that `read_answers` takes to mark the helper
-        // gone, so a request can't slip in after the last answer and wait
-        // for ever.
+        // Insert under the lock that `give_up` takes, so a request can't
+        // slip in after the helper is gone and wait for ever.
         {
-            let mut pending = self.pending.lock().unwrap();
+            let mut pending = self.shared.pending.lock().unwrap();
             if let Some(reason) = self.gone() {
                 let _ = tx.send(Err(HelperError::Gone(reason)));
             } else {
@@ -162,22 +225,10 @@ impl Helper {
                 if let Some(c) = clients {
                     msg["clients"] = c.into();
                 }
-                let _ = self.lines.send(format!("{msg}\n"));
+                self.shared.send(msg);
             }
         }
-        Request { id, answer: Some(rx), lines: self.lines.clone(), pending: self.pending.clone() }
-    }
-
-    /// Cancel a lookup by its id: the helper kills its child. An id that has
-    /// already answered is ignored.
-    pub fn cancel(&self, id: u64) {
-        cancel(&self.lines, &self.pending, id);
-    }
-}
-
-fn cancel(lines: &mpsc::UnboundedSender<String>, pending: &Pending, id: u64) {
-    if pending.lock().unwrap().remove(&id).is_some() {
-        let _ = lines.send(format!("{}\n", serde_json::json!({"cancel": id})));
+        Request { id, answer: Some(rx), shared: self.shared.clone() }
     }
 }
 
@@ -185,22 +236,25 @@ fn cancel(lines: &mpsc::UnboundedSender<String>, pending: &Pending, id: u64) {
 pub struct Request {
     id: u64,
     answer: Option<oneshot::Receiver<Answer>>,
-    lines: mpsc::UnboundedSender<String>,
-    pending: Pending,
+    shared: Arc<Shared>,
 }
 
 impl Request {
-    /// The id the helper knows this lookup by, for `Helper::cancel`.
-    pub fn id(&self) -> u64 {
-        self.id
-    }
-
-    /// The `-J` JSON, or why there is none.
+    /// The `-J` JSON, or why there is none. No answer in time gives up on
+    /// the helper, as a child that hangs this long is as good as dead.
     pub async fn answer(mut self) -> Answer {
         // Keep `answer` set while waiting, so dropping this future cancels.
-        let answer = self.answer.as_mut().unwrap().await;
+        let waited = tokio::time::timeout(self.shared.answer_timeout, self.answer.as_mut().unwrap()).await;
         self.answer = None;
-        answer.unwrap_or(Err(HelperError::Cancelled))
+        match waited {
+            Ok(Ok(answer)) => answer,
+            Ok(Err(_)) => Err(HelperError::Gone(self.shared.gone().unwrap_or_else(|| "the helper is gone".into()))),
+            Err(_) => {
+                let reason = format!("a lookup had no answer in {} s", self.shared.answer_timeout.as_secs());
+                self.shared.give_up(reason);
+                Err(HelperError::Gone(self.shared.gone().unwrap_or_default()))
+            }
+        }
     }
 }
 
@@ -209,15 +263,14 @@ impl Drop for Request {
         // Still waiting: the caller gave up on it (a cancelled Prefetch, a
         // lost race), so the helper kills its child.
         if self.answer.is_some() {
-            cancel(&self.lines, &self.pending, self.id);
+            self.shared.cancel(self.id);
         }
     }
 }
 
 async fn read_answers(
     mut stdout: BufReader<ChildStdout>,
-    pending: Pending,
-    gone: Arc<Mutex<Option<String>>>,
+    shared: Arc<Shared>,
     stderr_tail: Arc<Mutex<Vec<String>>>,
     notes: mpsc::UnboundedSender<Note>,
 ) {
@@ -236,6 +289,11 @@ async fn read_answers(
             }
         }
         let Some(id) = head["id"].as_u64() else { continue };
+        // A child that died unasked may have hit a bug in the helper or a
+        // crash in yt-dlp's native code: stop trusting the helper.
+        if let Some(why) = head["died"].as_str() {
+            break Some(format!("a lookup child died: {why}"));
+        }
         let answer = if let Some(n) = head["bytes"].as_u64() {
             let mut body = vec![0; n as usize];
             if stdout.read_exact(&mut body).await.is_err() {
@@ -245,18 +303,19 @@ async fn read_answers(
         } else {
             Err(HelperError::Lookup(head["error"].as_str().unwrap_or("lookup failed").to_string()))
         };
-        if let Some(tx) = pending.lock().unwrap().remove(&id) {
+        if let Some(tx) = shared.pending.lock().unwrap().remove(&id) {
             let _ = tx.send(answer);
         }
     };
-    // Let stderr catch up: its last line says why the helper exited.
-    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-    let reason = reason.unwrap_or_else(|| exit_reason(&stderr_tail, "the helper exited"));
-    let mut pending = pending.lock().unwrap();
-    *gone.lock().unwrap() = Some(reason.clone());
-    for (_, tx) in pending.drain() {
-        let _ = tx.send(Err(HelperError::Gone(reason.clone())));
-    }
+    let reason = match reason {
+        Some(reason) => reason,
+        None => {
+            // Let stderr catch up: its last line says why the helper exited.
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            exit_reason(&stderr_tail, "the helper exited")
+        }
+    };
+    shared.give_up(reason);
 }
 
 /// Keep the helper's last few stderr lines, which explain an exit.

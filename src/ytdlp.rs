@@ -213,7 +213,7 @@ pub struct YtDlp {
 struct HelperState {
     started: tokio::sync::OnceCell<Result<Arc<Helper>, String>>,
     /// Whether the reason the helper can't be used has been told once.
-    told: AtomicBool,
+    reason_logged: AtomicBool,
 }
 
 impl std::fmt::Debug for YtDlp {
@@ -252,8 +252,31 @@ pub struct Outcome {
     pub priority: Priority,
     /// Why the helper was not used, the first time a lookup falls back to
     /// the folder build (unless `start_helper` has told it already).
-    pub fallback: Option<String>,
+    pub no_helper_reason: Option<String>,
     pub result: Result<crate::domain::Resolved>,
+}
+
+/// A lookup run through `YtDlp::look_up_in_slot`.
+pub struct Finished {
+    pub outcome: Outcome,
+    /// How long the lookup that answered ran, from when it started (after
+    /// its wait for a slot).
+    pub secs: f32,
+    /// Whether a play lookup raced this Prefetch.
+    pub raced: bool,
+}
+
+/// What `YtDlp::look_up_in_slot` reports as it goes, for the Log.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Progress {
+    /// It got a slot and starts at this priority.
+    Started(Priority),
+    /// A play came for the Prefetch while it waited for a slot: it goes on
+    /// as the play lookup, at normal priority, in the Prefetch's place.
+    PlayTookThePlace,
+    /// A play came for the running Prefetch, which has run this many
+    /// seconds: a normal-priority lookup races it without a slot.
+    Raced(f32),
 }
 
 /// The venv the helper runs on, under $HOME, unless `KINE_HELPER_VENV`
@@ -282,12 +305,12 @@ impl YtDlp {
         let venv = std::env::var_os("KINE_HELPER_VENV")
             .map(std::path::PathBuf::from)
             .unwrap_or_else(|| std::path::PathBuf::from(&home).join(HELPER_VENV));
-        let helper = HelperCommand {
-            program: venv.join("bin/python"),
-            // -I: ignore PYTHON* variables, the user's site-packages and
-            // the working directory. The venv's packages still load.
-            args: vec!["-I".into(), "-c".into(), HELPER_SCRIPT.into(), browser.clone().into()],
-        };
+        // -I: ignore PYTHON* variables, the user's site-packages and the
+        // working directory. The venv's packages still load.
+        let mut args: Vec<std::ffi::OsString> =
+            vec!["-I".into(), "-c".into(), HELPER_SCRIPT.into(), browser.clone().into()];
+        args.extend(LOOKUP_OPTIONS.iter().map(Into::into));
+        let helper = HelperCommand::new(venv.join("bin/python"), args);
         YtDlp::new(bin, browser, Some(helper))
     }
 
@@ -297,7 +320,7 @@ impl YtDlp {
     pub async fn start_helper(&self) -> Result<String, String> {
         let started = self.helper().await.map(|h| h.version.clone());
         if started.is_err() {
-            self.state.told.store(true, Ordering::Relaxed);
+            self.state.reason_logged.store(true, Ordering::Relaxed);
         }
         started
     }
@@ -396,25 +419,76 @@ impl YtDlp {
     /// the lookup on either path. Both paths ask `LOOKUP_CLIENTS`, and an
     /// embed-disabled Video runs once more with yt-dlp's default clients.
     pub async fn look_up(&self, video_id: &str, priority: Priority) -> Outcome {
-        let (via, fallback, json) = match self.lookup_json(video_id, priority, true).await {
-            (_, told, Err(e)) if is_embed_disabled(&e.to_string()) => {
+        let (via, no_helper_reason, json) = match self.lookup_json(video_id, priority, true).await {
+            (_, reason, Err(e)) if is_embed_disabled(&e.to_string()) => {
                 let (via, again, json) = self.lookup_json(video_id, priority, false).await;
-                (via, told.or(again), json)
+                (via, reason.or(again), json)
             }
             first => first,
         };
-        Outcome { via, priority, fallback, result: json.and_then(|j| parse_resolved(&j)) }
+        Outcome { via, priority, no_helper_reason, result: json.and_then(|j| parse_resolved(&j)) }
     }
 
     /// A play waits for `running`, a Prefetch of the same Video at nice 10:
-    /// race a normal-priority lookup against it (ADR 0006). The first answer
-    /// wins. The other future is dropped, which cancels its helper child or
-    /// kills its folder-build process.
+    /// race a normal-priority lookup against it (ADR 0006). The first
+    /// successful answer wins, and the other future is dropped, which
+    /// cancels its helper child or kills its folder-build process. A failed
+    /// first answer waits for the other; the race fails only if both do.
     pub async fn race(&self, video_id: &str, running: impl std::future::Future<Output = Outcome>) -> Outcome {
         let play = self.look_up(video_id, Priority::Normal);
+        let (mut running, mut play) = (std::pin::pin!(running), std::pin::pin!(play));
+        let (first, second) = tokio::select! {
+            o = &mut running => if o.result.is_ok() { return o } else { (o, play.await) },
+            o = &mut play => if o.result.is_ok() { return o } else { (o, running.await) },
+        };
+        let no_helper_reason = first.no_helper_reason.clone().or(second.no_helper_reason.clone());
+        let winner = if second.result.is_ok() { second } else { first };
+        Outcome { no_helper_reason, ..winner }
+    }
+
+    /// One Stream lookup that waits for one of `slots` first, so at most
+    /// that many run at once (main.rs has 2). `play` fires when a play
+    /// waits for this lookup, a Prefetch:
+    /// - still waiting for a slot, it goes on as the play lookup at normal
+    ///   priority, keeping its place in the queue for a slot;
+    /// - already running, a normal-priority lookup races it (`race`)
+    ///   without waiting for a slot, as the Prefetch holds one. So a race
+    ///   can make 3 lookups run at once.
+    pub async fn look_up_in_slot(
+        &self,
+        video_id: &str,
+        priority: Priority,
+        slots: &tokio::sync::Semaphore,
+        mut play: Option<tokio::sync::oneshot::Receiver<()>>,
+        mut progress: impl FnMut(Progress),
+    ) -> Finished {
+        let mut priority = priority;
+        let _slot = {
+            let mut acquire = std::pin::pin!(slots.acquire());
+            loop {
+                tokio::select! {
+                    slot = &mut acquire => break slot,
+                    () = fired(&mut play) => {
+                        priority = Priority::Normal;
+                        progress(Progress::PlayTookThePlace);
+                    }
+                }
+            }
+        };
+        progress(Progress::Started(priority));
+        let started = std::time::Instant::now();
+        let mut lookup = std::pin::pin!(self.look_up(video_id, priority));
         tokio::select! {
-            o = running => o,
-            o = play => o,
+            outcome = &mut lookup => {
+                Finished { outcome, secs: started.elapsed().as_secs_f32(), raced: false }
+            }
+            () = fired(&mut play) => {
+                progress(Progress::Raced(started.elapsed().as_secs_f32()));
+                let raced = std::time::Instant::now();
+                let outcome = self.race(video_id, lookup).await;
+                let from = if outcome.priority == Priority::Normal { raced } else { started };
+                Finished { outcome, secs: from.elapsed().as_secs_f32(), raced: true }
+            }
         }
     }
 
@@ -435,19 +509,29 @@ impl YtDlp {
                 match request.answer().await {
                     Ok(json) => return (Via::Helper, None, Ok(json)),
                     Err(HelperError::Lookup(e)) => return (Via::Helper, None, Err(anyhow::anyhow!(e))),
-                    Err(HelperError::Cancelled) => {
-                        return (Via::Helper, None, Err(anyhow::anyhow!("cancelled")));
-                    }
                     Err(HelperError::Gone(reason)) => reason,
                 }
             }
             Err(reason) => reason,
         };
-        let fallback = (self.helper.is_some() && !self.state.told.swap(true, Ordering::Relaxed))
+        let fallback = (self.helper.is_some() && !self.state.reason_logged.swap(true, Ordering::Relaxed))
             .then_some(reason);
         let args = if lookup_clients { resolve_args(video_id) } else { default_client_args(video_id) };
         (Via::Folder, fallback, self.run(&args, priority).await)
     }
+}
+
+/// Resolves once `rx` gets its signal, and then never again. Never resolves
+/// without one, or once its sender is dropped.
+async fn fired(rx: &mut Option<tokio::sync::oneshot::Receiver<()>>) {
+    if let Some(r) = rx {
+        let got = r.await;
+        *rx = None;
+        if got.is_ok() {
+            return;
+        }
+    }
+    std::future::pending().await
 }
 
 /// The API clients a Stream lookup asks, as a yt-dlp `--extractor-args`
@@ -457,9 +541,6 @@ impl YtDlp {
 pub const LOOKUP_CLIENTS: &str = "youtube:player_client=web_embedded,tv_samsung";
 
 /// yt-dlp arguments for one Video's lookup, asking only `LOOKUP_CLIENTS`.
-/// `--no-check-formats`: kinetube chooses the Streams itself
-/// (`parse_resolved`), and yt-dlp's format test waits 2 s and downloads part
-/// of a Stream on every lookup.
 pub fn resolve_args(video_id: &str) -> Vec<String> {
     let mut args = default_client_args(video_id);
     args.splice(0..0, ["--extractor-args".to_string(), LOOKUP_CLIENTS.to_string()]);
@@ -469,13 +550,17 @@ pub fn resolve_args(video_id: &str) -> Vec<String> {
 /// `resolve_args` without the client argument: yt-dlp asks its default
 /// clients. The retry when `is_embed_disabled`.
 pub fn default_client_args(video_id: &str) -> Vec<String> {
-    vec![
-        "-J".into(),
-        "--no-playlist".into(),
-        "--no-check-formats".into(),
-        format!("https://www.youtube.com/watch?v={video_id}"),
-    ]
+    let mut args = vec!["-J".to_string()];
+    args.extend(LOOKUP_OPTIONS.iter().map(|o| o.to_string()));
+    args.push(format!("https://www.youtube.com/watch?v={video_id}"));
+    args
 }
+
+/// yt-dlp options of every Stream lookup, on the folder build and in the
+/// helper (which gets them as arguments). `--no-check-formats`: kinetube
+/// chooses the Streams itself (`parse_resolved`), and yt-dlp's format test
+/// waits 2 s and downloads part of a Stream on every lookup.
+pub const LOOKUP_OPTIONS: &[&str] = &["--no-playlist", "--no-check-formats"];
 
 /// Whether a lookup's error says YouTube refused `web_embedded` because the
 /// Video has embedding turned off. yt-dlp reports it as
@@ -493,8 +578,6 @@ pub enum Priority {
     Low,
 }
 
-/// PATH for yt-dlp, with ~/.local/bin added so it finds deno even when kinetube
-/// starts outside a login shell (a launcher, a desktop shortcut).
 /// yt-dlp's cache of preprocessed player JS, which the helper turns on:
 /// `$XDG_CACHE_HOME/yt-dlp/challenge-solver`, or under ~/.cache.
 pub fn player_cache_dir() -> std::path::PathBuf {
@@ -507,11 +590,13 @@ pub fn player_cache_dir() -> std::path::PathBuf {
 
 /// Delete every cached player in `dir` except the newest. Each is ~4 MB and
 /// yt-dlp never deletes them; a new one comes with every YouTube player
-/// release. A missing or empty folder is left alone.
+/// release. yt-dlp's other files there (its solver scripts) are left alone,
+/// and so is a missing or empty folder.
 pub fn keep_newest_cached_player(dir: &std::path::Path) {
     let Ok(entries) = std::fs::read_dir(dir) else { return };
     let mut files: Vec<_> = entries
         .filter_map(|e| e.ok())
+        .filter(|e| e.file_name().to_string_lossy().starts_with(CACHED_PLAYER_PREFIX))
         .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
         .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
         .collect();
@@ -522,6 +607,12 @@ pub fn keep_newest_cached_player(dir: &std::path::Path) {
     }
 }
 
+/// How yt-dlp names a cached player: its cache key `player:<url>`, quoted
+/// with `%` turned into `,` (`Cache._get_cache_fn`).
+const CACHED_PLAYER_PREFIX: &str = "player,3A";
+
+/// PATH for yt-dlp, with ~/.local/bin added so it finds deno even when kinetube
+/// starts outside a login shell (a launcher, a desktop shortcut).
 fn child_path() -> std::ffi::OsString {
     let mut dirs: Vec<std::path::PathBuf> = std::env::var_os("HOME")
         .map(|h| std::path::PathBuf::from(h).join(".local/bin"))

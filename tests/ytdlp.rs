@@ -160,6 +160,29 @@ fn only_the_newest_cached_player_is_kept() {
     assert_eq!(files_in(dir.path()), ["player,3Anewest.js.json"]);
 }
 
+/// yt-dlp keeps its solver scripts in the same folder, as `lib.json` and
+/// `core.json` (`ScriptType` in yt-dlp's ejs.py). Only `player:<url>` keys
+/// are players.
+#[test]
+fn the_cleanup_leaves_yt_dlps_other_files_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    cached_player(dir.path(), "lib.json", 3 * 86400);
+    cached_player(dir.path(), "core.json", 2 * 86400);
+    cached_player(dir.path(), "player,3Aold.js.json", 86400);
+    cached_player(dir.path(), "player,3Anewest.js.json", 60);
+    keep_newest_cached_player(dir.path());
+    assert_eq!(files_in(dir.path()), ["core.json", "lib.json", "player,3Anewest.js.json"]);
+}
+
+#[test]
+fn a_newer_solver_script_does_not_count_as_the_newest_player() {
+    let dir = tempfile::tempdir().unwrap();
+    cached_player(dir.path(), "player,3Aonly.js.json", 86400);
+    cached_player(dir.path(), "lib.json", 60);
+    keep_newest_cached_player(dir.path());
+    assert_eq!(files_in(dir.path()), ["lib.json", "player,3Aonly.js.json"]);
+}
+
 #[test]
 fn an_empty_or_missing_player_cache_is_left_alone() {
     let dir = tempfile::tempdir().unwrap();
