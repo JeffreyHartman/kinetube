@@ -138,10 +138,11 @@ impl Ipc {
     }
 
     /// Stop as if the Video ended: paused on its last frame, window open.
+    /// The seek is exact, or an HLS Stream can stop short of its end (ADR 0001).
     pub async fn stop(&self) -> Result<()> {
         self.send(vec![
             json!(["set_property", "pause", true]),
-            json!(["seek", 100, "absolute-percent"]),
+            json!(["seek", 100, "absolute-percent+exact"]),
         ])
         .await
     }

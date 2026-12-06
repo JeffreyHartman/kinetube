@@ -6,7 +6,8 @@
 //! Loads Home, resolves two Videos (the second as a Prefetch, under nice),
 //! starts a Player in Listen, loads the second Video in its place (kinetube
 //! holds the Queue, the Player plays one Video), prints Now Playing, stops
-//! the Player and checks that it reports the end of the Video, then closes it.
+//! the Player and checks that it reports the end of the Video, then closes it
+//! (also when a check fails).
 //! Between those, it restarts the second Video in Watch at 360p from where it
 //! is, as picking a Quality does.
 
@@ -44,6 +45,7 @@ async fn main() -> anyhow::Result<()> {
     let backend = Backend::detect();
     println!("Player backend: {backend:?}");
     let sock = std::path::PathBuf::from("/tmp/kine-smoke.sock");
+    let _quit = QuitOnDrop(sock.clone());
     let t = Instant::now();
     let ipc = player::launch(&backend, &sock, &play(a.listen.as_deref().unwrap(), &home[0].title, Mode::Listen, None)).await?;
     println!("Player up in {:.1?}", t.elapsed());
@@ -68,16 +70,33 @@ async fn main() -> anyhow::Result<()> {
     println!("At 360p: {:?} at {:?}", s.title, s.position);
     anyhow::ensure!(s.stream.as_deref() == Some(low), "the 360p Stream is not loaded");
     anyhow::ensure!(s.position.is_some_and(|p| p >= here), "the 360p Stream did not start at {here} s");
+    // Right after a load, an HLS Stream took up to 11 s to report the end
+    // (#26), so wait well past that.
     ipc.stop().await?;
-    tokio::time::sleep(Duration::from_secs(2)).await;
-    let s = ipc.status().await?;
-    println!("After stop: {:?} paused={} ended={}", s.title, s.paused, s.ended);
+    let t = Instant::now();
+    let s = loop {
+        let s = ipc.status().await?;
+        if s.ended || t.elapsed() > Duration::from_secs(30) {
+            break s;
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    };
+    println!("After stop: {:?} paused={} ended={} in {:.1?}", s.title, s.paused, s.ended, t.elapsed());
     anyhow::ensure!(s.ended, "the Player did not report the end of the Video");
-    let _ = std::process::Command::new("sh")
-        .arg("-c")
-        .arg("echo '{\"command\":[\"quit\"]}' | nc -U -w 1 /tmp/kine-smoke.sock")
-        .output();
     Ok(())
+}
+
+/// Quits the Player on this socket when `main` returns, whether a check
+/// failed or not.
+struct QuitOnDrop(std::path::PathBuf);
+
+impl Drop for QuitOnDrop {
+    fn drop(&mut self) {
+        let _ = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(format!("echo '{{\"command\":[\"quit\"]}}' | nc -U -w 1 {}", self.0.display()))
+            .output();
+    }
 }
 
 fn play(stream: &str, title: &str, mode: Mode, start: Option<f64>) -> Play {
