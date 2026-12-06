@@ -1,0 +1,156 @@
+"""kinetube's lookup helper (ADR 0006), embedded in the kine binary.
+
+Runs on the helper venv: python -I -c <this> <browser>. Imports yt_dlp and
+reads the browser cookies once, then answers JSON-line lookups on stdin and
+stdout, one forked child per lookup. The protocol is described in
+src/helper.rs.
+
+The parent must stay single-threaded, or fork may deadlock a child: never
+run yt-dlp verbose here, and never read `ydl.proxies` (macOS's proxy lookup
+starts threads). Each child does both itself after the fork.
+"""
+
+import json
+import os
+import selectors
+import signal
+import sys
+
+
+def main():
+    browser = sys.argv[1]
+    import yt_dlp
+
+    # The same options the folder build gets from kine's arguments, and
+    # from any yt-dlp config file.
+    opts = yt_dlp.parse_options([
+        "--cookies-from-browser", browser,
+        "--no-playlist", "--no-check-formats", "--no-warnings",
+        "--simulate", "--quiet", "--no-color",
+    ]).ydl_opts
+    opts["logger"] = Quiet()
+    ydl = yt_dlp.YoutubeDL(opts)
+    ydl.cookiejar  # read the cookies now, once, not in every child
+    send({"ready": True, "yt_dlp": yt_dlp.version.__version__})
+    serve(ydl)
+
+
+class Quiet:
+    """yt-dlp's messages. Errors come back as the lookup's exception."""
+
+    def debug(self, msg):
+        pass
+
+    info = warning = error = debug
+
+
+def send(head, body=b""):
+    out = sys.stdout.buffer
+    out.write(json.dumps(head).encode() + b"\n" + body)
+    out.flush()
+
+
+def serve(ydl):
+    sel = selectors.DefaultSelector()
+    sel.register(0, selectors.EVENT_READ)
+    jobs = {}  # request id -> {"pid", "fd", "out"}
+    pending = b""
+    while True:
+        for key, _ in sel.select():
+            if key.fd == 0:
+                chunk = os.read(0, 1 << 16)
+                if not chunk:  # kine has gone
+                    for job in jobs.values():
+                        kill(job)
+                    return
+                pending += chunk
+                while b"\n" in pending:
+                    line, pending = pending.split(b"\n", 1)
+                    if line.strip():
+                        handle(json.loads(line), ydl, sel, jobs)
+            else:
+                rid = key.data
+                job = jobs.get(rid)
+                if job is None:  # cancelled earlier in this round
+                    continue
+                chunk = os.read(job["fd"], 1 << 16)
+                if chunk:
+                    job["out"].append(chunk)
+                    continue
+                del jobs[rid]
+                sel.unregister(job["fd"])
+                os.close(job["fd"])
+                _, status = os.waitpid(job["pid"], 0)
+                answer(rid, b"".join(job["out"]), status)
+
+
+def handle(msg, ydl, sel, jobs):
+    if "cancel" in msg:
+        job = jobs.pop(msg["cancel"], None)
+        if job:
+            sel.unregister(job["fd"])
+            kill(job)
+        return
+    r, w = os.pipe()
+    pid = os.fork()
+    if pid == 0:
+        os.close(r)
+        child(ydl, msg, w)
+    os.close(w)
+    try:
+        os.setpgid(pid, pid)
+    except OSError:
+        pass  # the child did it first
+    jobs[msg["id"]] = {"pid": pid, "fd": r, "out": []}
+    sel.register(r, selectors.EVENT_READ, msg["id"])
+
+
+def kill(job):
+    """Kill a child and whatever it started (deno)."""
+    try:
+        os.killpg(job["pid"], signal.SIGKILL)
+    except OSError:
+        pass
+    os.close(job["fd"])
+    os.waitpid(job["pid"], 0)
+
+
+def answer(rid, out, status):
+    kind, _, body = out.partition(b"\n")
+    if kind == b"ok":
+        send({"id": rid, "bytes": len(body)}, body)
+    elif kind == b"err":
+        send({"id": rid, "error": body.decode(errors="replace")})
+    else:
+        send({"id": rid, "error": f"the lookup child exited with status {status}"})
+
+
+def child(ydl, msg, w):
+    try:
+        # Its own process group, so a cancel kills deno too.
+        os.setpgid(0, 0)
+        null = os.open(os.devnull, os.O_RDWR)
+        os.dup2(null, 0)
+        os.dup2(null, 1)
+        signal.signal(signal.SIGINT, signal.SIG_DFL)
+        if msg.get("prefetch"):
+            os.nice(10)
+        if msg.get("clients"):
+            ydl.params["extractor_args"] = {
+                **ydl.params.get("extractor_args", {}),
+                "youtube": {"player_client": msg["clients"].split(",")},
+            }
+        url = f"https://www.youtube.com/watch?v={msg['video']}"
+        info = ydl.extract_info(url, download=False)
+        out = b"ok\n" + json.dumps(ydl.sanitize_info(info)).encode()
+    except BaseException as e:  # noqa: BLE001
+        text = str(e).strip().splitlines()[:1] or ["lookup failed"]
+        out = b"err\n" + text[0].removeprefix("ERROR: ").encode()
+    view = memoryview(out)
+    while view:
+        view = view[os.write(w, view):]
+    os._exit(0)
+
+
+if __name__ == "__main__":
+    main()

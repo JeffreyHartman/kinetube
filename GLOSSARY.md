@@ -22,6 +22,8 @@
 
 **Prefetch**: looking up a Video's Streams before play is pressed, so playback starts without waiting. A Prefetch starts once the cursor rests on a Video. It is cancelled when the cursor rests on another Video, unless a play is waiting for it or the Video is in the Queue. When no lookup runs, every Queue entry without a fresh Stream is Prefetched too, one at a time, from the row that plays downwards and then the rows above it. Only one Prefetch runs at a time.
 
+**Lookup helper**: the process that runs Stream lookups for the whole kinetube run, with yt-dlp already loaded and the cookies already read. When it can't start or exits, lookups use the separate yt-dlp (the folder build) for the rest of the run. Feeds always use the folder build.
+
 **Player**: one video player that kinetube controls: a window on this computer, or a TV. There can be several. A Player plays one Video at a time and keeps no list of its own. Closing a Player loses nothing.
 
 **Roku**: a Roku device on the home network, as a scan finds it. Messages about a scan say Roku, because a Roku is not a TV to kinetube until it has the kinetube app.

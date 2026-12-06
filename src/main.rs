@@ -20,7 +20,7 @@ use kinetube::domain::{Play, QueueEntry, Tv};
 use kinetube::tv::TvPlayer;
 use kinetube::player::{self, Backend, Ipc, Status};
 use kinetube::ui::{self, View};
-use kinetube::ytdlp::YtDlp;
+use kinetube::ytdlp::{Priority, YtDlp};
 
 struct Runtime {
     tx: mpsc::UnboundedSender<Msg>,
@@ -30,8 +30,9 @@ struct Runtime {
     backend: Arc<Backend>,
     /// yt-dlp lookups are CPU-heavy (~7 s of CPU each on a dual-core Intel laptop).
     resolve_slots: Arc<Semaphore>,
-    /// The running Prefetch. Aborting its task drops the yt-dlp child, and
-    /// `kill_on_drop` kills it.
+    /// The running Prefetch. Aborting its task drops its lookup: the helper
+    /// gets a cancel and kills its child, or `kill_on_drop` kills the folder
+    /// build.
     prefetch: Option<(String, tokio::task::AbortHandle)>,
     /// Each Player's task, which runs the commands sent here in order.
     players: HashMap<PlayerId, mpsc::UnboundedSender<Effect>>,
@@ -90,6 +91,17 @@ async fn run(
     };
     report(&tx, LogKind::Info, format!("kinetube started, Players open in {player_name}"));
     report(&tx, LogKind::Info, format!("images: {:?}", picker.protocol_type()));
+    tokio::spawn({
+        let (y, tx) = (rt.ytdlp.clone(), tx.clone());
+        let started = std::time::Instant::now();
+        async move {
+            let secs = || started.elapsed().as_secs_f32();
+            match y.start_helper().await {
+                Ok(v) => report(&tx, LogKind::Info, format!("lookup helper ready in {:.1}s, yt-dlp {v}", secs())),
+                Err(why) => report(&tx, LogKind::Warn, format!("lookup helper unavailable, lookups use yt-dlp: {why}")),
+            }
+        }
+    });
     for e in effects {
         rt.perform(e);
     }
@@ -223,13 +235,18 @@ impl Runtime {
             let _permit = slots.acquire().await;
             let started = std::time::Instant::now();
             let what = if prefetch { "prefetch" } else { "resolve" };
-            report(&tx, LogKind::Info, format!("{what} {id}: yt-dlp lookup"));
-            let result = if prefetch { y.prefetch(&id).await } else { y.resolve(&id).await };
-            let result = result.map_err(|e| e.to_string());
+            report(&tx, LogKind::Info, format!("{what} {id}: lookup"));
+            let priority = if prefetch { Priority::Low } else { Priority::Normal };
+            let outcome = y.look_up(&id, priority).await;
+            if let Some(why) = &outcome.fallback {
+                report(&tx, LogKind::Warn, format!("lookup helper unavailable, lookups use yt-dlp: {why}"));
+            }
+            let via = outcome.via;
+            let result = outcome.result.map_err(|e| e.to_string());
             let secs = started.elapsed().as_secs_f32();
             match &result {
-                Ok(_) => report(&tx, LogKind::Ok, format!("{what} {id}: ok in {secs:.1}s")),
-                Err(e) => report(&tx, LogKind::Err, format!("{what} {id}: failed in {secs:.1}s: {e}")),
+                Ok(_) => report(&tx, LogKind::Ok, format!("{what} {id}: {via} ok in {secs:.1}s")),
+                Err(e) => report(&tx, LogKind::Err, format!("{what} {id}: {via} failed in {secs:.1}s: {e}")),
             }
             let _ = tx.send(Msg::Resolved { id, result });
         })

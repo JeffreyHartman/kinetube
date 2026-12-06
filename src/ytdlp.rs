@@ -2,8 +2,12 @@
 //! comes through here: Feeds, Details and Streams.
 
 use crate::domain::{Feed, Video};
+pub use crate::helper::HelperCommand;
+use crate::helper::{Helper, HelperError};
 use anyhow::{Context, Result};
 use serde::Deserialize;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// How many Videos a Search or Channel lists.
 pub const LIST_LEN: usize = 40;
@@ -192,16 +196,78 @@ pub fn parse_resolved(json: &str) -> Result<crate::domain::Resolved> {
 }
 
 /// Settings for running yt-dlp. Read from the environment once at startup.
-#[derive(Debug, Clone)]
+///
+/// Stream lookups run in the lookup helper (`crate::helper`, ADR 0006) when
+/// it starts, and in the folder build at `bin` when it can't, or once it has
+/// exited. Feeds always use the folder build.
+#[derive(Clone)]
 pub struct YtDlp {
     pub bin: std::path::PathBuf,
     /// Browser whose YouTube login cookies yt-dlp reads.
     pub browser: String,
+    helper: Option<HelperCommand>,
+    state: Arc<HelperState>,
 }
 
+#[derive(Default)]
+struct HelperState {
+    started: tokio::sync::OnceCell<Result<Arc<Helper>, String>>,
+    /// Whether the reason the helper can't be used has been told once.
+    told: AtomicBool,
+}
+
+impl std::fmt::Debug for YtDlp {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("YtDlp")
+            .field("bin", &self.bin)
+            .field("browser", &self.browser)
+            .field("helper", &self.helper.as_ref().map(|h| &h.program))
+            .finish()
+    }
+}
+
+/// Which yt-dlp ran a lookup. The Log names it on each lookup line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Via {
+    /// A forked child of the lookup helper.
+    Helper,
+    /// The folder build, one process per lookup.
+    Folder,
+}
+
+impl std::fmt::Display for Via {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Via::Helper => "helper",
+            Via::Folder => "yt-dlp",
+        })
+    }
+}
+
+/// A finished Stream lookup.
+pub struct Outcome {
+    pub via: Via,
+    /// Why the helper was not used, the first time a lookup falls back to
+    /// the folder build (unless `start_helper` has told it already).
+    pub fallback: Option<String>,
+    pub result: Result<crate::domain::Resolved>,
+}
+
+/// The venv the helper runs on, under $HOME, unless `KINE_HELPER_VENV`
+/// names another.
+pub const HELPER_VENV: &str = ".local/opt/kine-helper";
+
+/// The helper script, embedded in the binary. See `crate::helper`.
+pub const HELPER_SCRIPT: &str = include_str!("helper.py");
+
 impl YtDlp {
-    /// `KINE_YTDLP` and `KINE_BROWSER` override the defaults: yt-dlp from
-    /// PATH (or ~/.local/bin), Safari on macOS / Firefox elsewhere.
+    pub fn new(bin: std::path::PathBuf, browser: String, helper: Option<HelperCommand>) -> Self {
+        YtDlp { bin, browser, helper, state: Arc::default() }
+    }
+
+    /// `KINE_YTDLP`, `KINE_BROWSER` and `KINE_HELPER_VENV` override the
+    /// defaults: yt-dlp from PATH (or ~/.local/bin), Safari on macOS /
+    /// Firefox elsewhere, and the helper venv at ~/.local/opt/kine-helper.
     pub fn from_env() -> Self {
         let home = std::env::var("HOME").unwrap_or_default();
         let bin = std::env::var("KINE_YTDLP").map(Into::into).unwrap_or_else(|_| {
@@ -209,9 +275,41 @@ impl YtDlp {
             if local.exists() { local } else { "yt-dlp".into() }
         });
         let default_browser = if cfg!(target_os = "macos") { "safari" } else { "firefox" };
-        YtDlp {
-            bin,
-            browser: std::env::var("KINE_BROWSER").unwrap_or_else(|_| default_browser.into()),
+        let browser = std::env::var("KINE_BROWSER").unwrap_or_else(|_| default_browser.into());
+        let venv = std::env::var_os("KINE_HELPER_VENV")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::path::PathBuf::from(&home).join(HELPER_VENV));
+        let helper = HelperCommand {
+            program: venv.join("bin/python"),
+            // -I: ignore PYTHON* variables, the user's site-packages and
+            // the working directory. The venv's packages still load.
+            args: vec!["-I".into(), "-c".into(), HELPER_SCRIPT.into(), browser.clone().into()],
+        };
+        YtDlp::new(bin, browser, Some(helper))
+    }
+
+    /// Start the lookup helper now, so the first lookup does not wait for
+    /// it. Gives yt-dlp's version in the helper, or why lookups will use
+    /// the folder build. A lookup starts it itself if this was not called.
+    pub async fn start_helper(&self) -> Result<String, String> {
+        let started = self.helper().await.map(|h| h.version.clone());
+        if started.is_err() {
+            self.state.told.store(true, Ordering::Relaxed);
+        }
+        started
+    }
+
+    async fn helper(&self) -> Result<Arc<Helper>, String> {
+        let Some(cmd) = &self.helper else { return Err("no helper configured".into()) };
+        let helper = self
+            .state
+            .started
+            .get_or_init(|| async { Helper::start(cmd, &child_path()).await.map(Arc::new) })
+            .await
+            .clone()?;
+        match helper.gone() {
+            Some(reason) => Err(reason),
+            None => Ok(helper),
         }
     }
 
@@ -267,19 +365,54 @@ impl YtDlp {
     }
 
     pub async fn resolve(&self, video_id: &str) -> Result<crate::domain::Resolved> {
-        self.resolve_at(video_id, Priority::Normal).await
+        self.look_up(video_id, Priority::Normal).await.result
     }
 
     /// `resolve` at low CPU priority: the UI and any playing Player get the
     /// CPU first. One lookup is ~7 s of CPU, close to a whole core on the
     /// target Macs.
     pub async fn prefetch(&self, video_id: &str) -> Result<crate::domain::Resolved> {
-        self.resolve_at(video_id, Priority::Low).await
+        self.look_up(video_id, Priority::Low).await.result
     }
 
-    async fn resolve_at(&self, video_id: &str, priority: Priority) -> Result<crate::domain::Resolved> {
-        let json = self.run(&resolve_args(video_id), priority).await?;
-        parse_resolved(&json)
+    /// One Video's Stream lookup, saying which yt-dlp ran it. In the helper
+    /// when it runs, else in the folder build. Dropping the future stops
+    /// the lookup on either path.
+    pub async fn look_up(&self, video_id: &str, priority: Priority) -> Outcome {
+        let (via, fallback, json) = self.lookup_json(video_id, priority, None).await;
+        Outcome { via, fallback, result: json.and_then(|j| parse_resolved(&j)) }
+    }
+
+    /// The `-J` JSON of one lookup with the given `youtube:player_client`
+    /// value (`None`: yt-dlp's default clients), the same on both paths.
+    async fn lookup_json(
+        &self,
+        video_id: &str,
+        priority: Priority,
+        clients: Option<&str>,
+    ) -> (Via, Option<String>, Result<String>) {
+        let reason = match self.helper().await {
+            Ok(helper) => {
+                let request = helper.lookup(video_id, priority == Priority::Low, clients);
+                match request.answer().await {
+                    Ok(json) => return (Via::Helper, None, Ok(json)),
+                    Err(HelperError::Lookup(e)) => return (Via::Helper, None, Err(anyhow::anyhow!(e))),
+                    Err(HelperError::Cancelled) => {
+                        return (Via::Helper, None, Err(anyhow::anyhow!("cancelled")));
+                    }
+                    Err(HelperError::Gone(reason)) => reason,
+                }
+            }
+            Err(reason) => reason,
+        };
+        let fallback = (self.helper.is_some() && !self.state.told.swap(true, Ordering::Relaxed))
+            .then_some(reason);
+        let mut args = resolve_args(video_id);
+        if let Some(c) = clients {
+            args.insert(0, format!("youtube:player_client={c}"));
+            args.insert(0, "--extractor-args".into());
+        }
+        (Via::Folder, fallback, self.run(&args, priority).await)
     }
 }
 
@@ -295,8 +428,9 @@ pub fn resolve_args(video_id: &str) -> Vec<String> {
     ]
 }
 
-#[derive(Clone, Copy)]
-enum Priority {
+/// CPU priority of a lookup. A Prefetch runs at `Low` (nice 10).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Priority {
     Normal,
     Low,
 }
