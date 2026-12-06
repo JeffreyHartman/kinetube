@@ -420,8 +420,9 @@ pub struct App {
     failed: HashMap<String, String>,
     in_flight: HashSet<String>,
     prefetching: Option<String>,
-    /// The Prefetch a play has raced a normal-priority lookup against.
-    raced: Option<String>,
+    /// Whether a play has asked for the running Prefetch's Video, so the
+    /// runtime races (or replaces) it. Cleared with `prefetching`.
+    prefetch_raced: bool,
     /// Details from the watch page. `Err` falls back to the Stream lookup's.
     fetched_details: HashMap<String, Result<Details, String>>,
     details_in_flight: HashSet<String>,
@@ -504,7 +505,7 @@ impl App {
             failed: HashMap::new(),
             in_flight: HashSet::new(),
             prefetching: None,
-            raced: None,
+            prefetch_raced: false,
             fetched_details: HashMap::new(),
             details_in_flight: HashSet::new(),
             pending_now: vec![],
@@ -1185,7 +1186,7 @@ impl App {
         }
         let id = self.prefetching.take()?;
         self.in_flight.remove(&id);
-        self.raced.take_if(|r| *r == id);
+        self.prefetch_raced = false;
         Some(Effect::CancelPrefetch(id))
     }
 
@@ -1227,8 +1228,8 @@ impl App {
         if self.in_flight.insert(id.clone()) {
             return vec![Effect::Resolve(id)];
         }
-        if self.prefetching.as_ref() == Some(&id) && self.raced.as_ref() != Some(&id) {
-            self.raced = Some(id.clone());
+        if self.prefetching.as_ref() == Some(&id) && !self.prefetch_raced {
+            self.prefetch_raced = true;
             return vec![Effect::Resolve(id)];
         }
         vec![]
@@ -1238,8 +1239,8 @@ impl App {
         self.in_flight.remove(&id);
         if self.prefetching.as_deref() == Some(id.as_str()) {
             self.prefetching = None;
+            self.prefetch_raced = false;
         }
-        self.raced.take_if(|r| *r == id);
         let queue_waited = self.queue_waits_for.as_deref() == Some(id.as_str());
         match result {
             Ok(r) => {
