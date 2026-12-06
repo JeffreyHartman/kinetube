@@ -299,6 +299,12 @@ impl YtDlp {
         started
     }
 
+    /// The running helper's notes (its cookie reads), for the debug log
+    /// file. `None` without a helper, or after the first call.
+    pub async fn helper_notes(&self) -> Option<tokio::sync::mpsc::UnboundedReceiver<crate::helper::Note>> {
+        self.helper().await.ok()?.take_notes()
+    }
+
     async fn helper(&self) -> Result<Arc<Helper>, String> {
         let Some(cmd) = &self.helper else { return Err("no helper configured".into()) };
         let helper = self

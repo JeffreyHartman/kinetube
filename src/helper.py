@@ -12,9 +12,11 @@ starts threads). Each child does both itself after the fork.
 
 import json
 import os
+import pickle
 import selectors
 import signal
 import sys
+import time
 
 
 def main():
@@ -81,7 +83,11 @@ def serve(ydl):
                 sel.unregister(job["fd"])
                 os.close(job["fd"])
                 _, status = os.waitpid(job["pid"], 0)
-                answer(rid, b"".join(job["out"]), status)
+                if rid == COOKIES:
+                    cookies_read(ydl, job)
+                else:
+                    answer(rid, b"".join(job["out"]), status)
+                    read_cookies_again(ydl, sel, jobs)
 
 
 def handle(msg, ydl, sel, jobs):
@@ -103,6 +109,74 @@ def handle(msg, ydl, sel, jobs):
         pass  # the child did it first
     jobs[msg["id"]] = {"pid": pid, "fd": r, "out": []}
     sel.register(r, selectors.EVENT_READ, msg["id"])
+
+
+# The cookie read's key in `jobs`; lookup ids are numbers.
+COOKIES = "cookies"
+
+
+def read_cookies_again(ydl, sel, jobs):
+    """YouTube rotates login cookies during a long run, and a child's
+    updates die with it. So after each lookup, a forked child reads the
+    browser cookies again (Safari: ~0.2 s) and hands them back. The parent
+    never waits for it: a lookup asked meanwhile forks at once with the
+    cookies it has. A fork, not a thread, keeps the parent single-threaded.
+    """
+    if COOKIES in jobs:
+        return  # a read is running; it is as fresh as this one would be
+    r, w = os.pipe()
+    pid = os.fork()
+    if pid == 0:
+        os.close(r)
+        try:
+            os.setpgid(0, 0)
+            null = os.open(os.devnull, os.O_RDWR)
+            os.dup2(null, 0)
+            os.dup2(null, 1)
+            signal.signal(signal.SIGINT, signal.SIG_DFL)
+            os.nice(10)
+            ydl.__dict__.pop("cookiejar", None)
+            out = b"ok\n" + pickle.dumps(list(ydl.cookiejar))
+        except BaseException as e:  # noqa: BLE001
+            out = b"err\n" + first_line(e).encode()
+        write_all(w, out)
+        os._exit(0)
+    os.close(w)
+    try:
+        os.setpgid(pid, pid)
+    except OSError:
+        pass  # the child did it first
+    jobs[COOKIES] = {"pid": pid, "fd": r, "out": [], "started": time.monotonic()}
+    sel.register(r, selectors.EVENT_READ, COOKIES)
+
+
+def cookies_read(ydl, job):
+    """Use the cookies a read handed back, or keep the old ones."""
+    secs = time.monotonic() - job["started"]
+    kind, _, body = b"".join(job["out"]).partition(b"\n")
+    try:
+        if kind != b"ok":
+            raise RuntimeError(body.decode(errors="replace") or "the cookie read exited")
+        cookies = pickle.loads(body)
+        jar = type(ydl.cookiejar)()
+        for cookie in cookies:
+            jar.set_cookie(cookie)
+    except Exception as e:  # noqa: BLE001
+        send({"warn": f"helper cookie read failed in {secs:.2f}s, keeping the old cookies: {first_line(e)}"})
+        return
+    ydl.__dict__["cookiejar"] = jar
+    send({"log": f"helper cookies read again in {secs:.2f}s, {len(cookies)} cookies"})
+
+
+def first_line(e):
+    text = str(e).strip().splitlines()[:1] or [type(e).__name__]
+    return text[0].removeprefix("ERROR: ")
+
+
+def write_all(fd, data):
+    view = memoryview(data)
+    while view:
+        view = view[os.write(fd, view):]
 
 
 def kill(job):

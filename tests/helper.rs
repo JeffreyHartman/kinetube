@@ -3,6 +3,7 @@
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
+use kinetube::helper::Note;
 use kinetube::ytdlp::{HelperCommand, Priority, Via, YtDlp};
 
 const FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/video_full.json");
@@ -187,4 +188,136 @@ async fn wait_for(done: impl Fn() -> bool) -> bool {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     false
+}
+
+// The real helper script, run on python3 with a fake `yt_dlp` package in
+// place of the venv's. The fake reads its "browser cookies" from the file
+// `cookie` (the word `fail` makes the read fail), after sleeping for the
+// seconds in `delay`, and a lookup answers with the SID cookie it was given.
+
+const FAKE_YT_DLP: &str = r#"
+import functools, http.cookiejar, os, time
+from . import version
+
+DIR = os.environ["KINE_FAKE_DIR"]
+
+class _Parsed:
+    ydl_opts = {}
+
+def parse_options(argv):
+    return _Parsed()
+
+def _read_cookies():
+    try:
+        time.sleep(float(open(os.path.join(DIR, "delay")).read()))
+    except FileNotFoundError:
+        pass
+    value = open(os.path.join(DIR, "cookie")).read().strip()
+    if value == "fail":
+        raise OSError("Safari cookies are locked")
+    jar = http.cookiejar.CookieJar()
+    jar.set_cookie(http.cookiejar.Cookie(
+        0, "SID", value, None, False, ".youtube.com", True, True, "/", False,
+        True, None, False, None, None, {}))
+    return jar
+
+class YoutubeDL:
+    def __init__(self, opts):
+        self.params = dict(opts)
+
+    @functools.cached_property
+    def cookiejar(self):
+        return _read_cookies()
+
+    def extract_info(self, url, download=False):
+        return {"id": url[-11:], "sid": [c.value for c in self.cookiejar][0]}
+
+    def sanitize_info(self, info):
+        return info
+"#;
+
+struct RealScript {
+    dir: tempfile::TempDir,
+    helper: kinetube::helper::Helper,
+}
+
+impl RealScript {
+    /// Start the real helper script with browser cookie `cookie`.
+    async fn start(cookie: &str) -> RealScript {
+        let dir = tempfile::tempdir().unwrap();
+        let pkg = dir.path().join("yt_dlp");
+        std::fs::create_dir(&pkg).unwrap();
+        std::fs::write(pkg.join("__init__.py"), FAKE_YT_DLP).unwrap();
+        std::fs::write(pkg.join("version.py"), "__version__ = 'fake'\n").unwrap();
+        std::fs::write(dir.path().join("cookie"), cookie).unwrap();
+        let python = dir.path().join("python");
+        let d = dir.path().display();
+        write_script(&python, &format!(
+            "#!/bin/sh\nexport PYTHONPATH='{d}' KINE_FAKE_DIR='{d}'\nexec python3 \"$@\"\n"
+        ));
+        let cmd = HelperCommand {
+            program: python,
+            args: vec!["-c".into(), kinetube::ytdlp::HELPER_SCRIPT.into(), "safari".into()],
+        };
+        let path = std::env::var_os("PATH").unwrap();
+        let helper = kinetube::helper::Helper::start(&cmd, &path).await.unwrap();
+        RealScript { dir, helper }
+    }
+
+    /// The browser's cookie from now on, read after `delay` seconds.
+    fn browser_has(&self, cookie: &str, delay: f32) {
+        std::fs::write(self.dir.path().join("delay"), delay.to_string()).unwrap();
+        std::fs::write(self.dir.path().join("cookie"), cookie).unwrap();
+    }
+
+    /// The SID cookie a lookup ran with.
+    async fn lookup_cookie(&self) -> String {
+        let json = self.helper.lookup("6vFeAxg0ixY", false, None).answer().await.unwrap();
+        let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+        v["sid"].as_str().unwrap().to_string()
+    }
+}
+
+/// The next note the helper sends, within 5 s.
+async fn next_note(notes: &mut tokio::sync::mpsc::UnboundedReceiver<Note>) -> Note {
+    tokio::time::timeout(Duration::from_secs(5), notes.recv()).await.unwrap().unwrap()
+}
+
+#[tokio::test]
+async fn the_helper_reads_the_cookies_again_after_a_lookup_for_the_next_one() {
+    let h = RealScript::start("old").await;
+    let mut notes = h.helper.take_notes().unwrap();
+    h.browser_has("new", 0.0);
+    assert_eq!(h.lookup_cookie().await, "old", "a lookup does not read the cookies itself");
+    let note = next_note(&mut notes).await;
+    assert!(!note.warn, "{note:?}");
+    assert!(note.text.contains("cookies read again"), "{note:?}");
+    assert_eq!(h.lookup_cookie().await, "new");
+}
+
+#[tokio::test]
+async fn a_lookup_asked_during_a_cookie_read_does_not_wait_for_it() {
+    let h = RealScript::start("old").await;
+    let mut notes = h.helper.take_notes().unwrap();
+    h.browser_has("new", 3.0);
+    assert_eq!(h.lookup_cookie().await, "old");
+    let asked = std::time::Instant::now();
+    assert_eq!(h.lookup_cookie().await, "old", "it runs with the cookies the helper has");
+    assert!(asked.elapsed() < Duration::from_millis(1500), "waited {:?} for the cookie read", asked.elapsed());
+    let note = next_note(&mut notes).await;
+    assert!(note.text.contains("cookies read again"), "{note:?}");
+    assert_eq!(h.lookup_cookie().await, "new");
+}
+
+#[tokio::test]
+async fn a_failed_cookie_read_keeps_the_old_cookies_and_the_helper() {
+    let h = RealScript::start("old").await;
+    let mut notes = h.helper.take_notes().unwrap();
+    h.browser_has("fail", 0.0);
+    assert_eq!(h.lookup_cookie().await, "old");
+    let note = next_note(&mut notes).await;
+    assert!(note.warn, "{note:?}");
+    assert!(note.text.contains("Safari cookies are locked"), "{note:?}");
+    assert_eq!(h.lookup_cookie().await, "old");
+    assert!(h.helper.gone().is_none());
 }

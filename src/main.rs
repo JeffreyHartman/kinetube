@@ -100,6 +100,15 @@ async fn run(
                 Ok(v) => report(&tx, LogKind::Info, format!("lookup helper ready in {:.1}s, yt-dlp {v}", secs())),
                 Err(why) => report(&tx, LogKind::Warn, format!("lookup helper unavailable, lookups use yt-dlp: {why}")),
             }
+            // Cookie reads go to the debug log file only, unless one fails.
+            let Some(mut notes) = y.helper_notes().await else { return };
+            while let Some(note) = notes.recv().await {
+                if note.warn {
+                    report(&tx, LogKind::Warn, note.text);
+                } else {
+                    log(&note.text);
+                }
+            }
         }
     });
     for e in effects {

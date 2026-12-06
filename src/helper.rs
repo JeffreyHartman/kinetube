@@ -10,7 +10,13 @@
 //! answer    helper → {"id": 7, "bytes": N} and then N bytes of `yt-dlp -J` JSON
 //!           helper → {"id": 7, "error": "<yt-dlp's error>"}
 //! cancel    kine   → {"cancel": 7}      (no answer; the child is killed)
+//! note      helper → {"log": "<text>"} or {"warn": "<text>"}, for the debug log
 //! ```
+//!
+//! After each answered lookup the helper reads the browser cookies again in
+//! a forked child of its own, so the next lookup gets current ones and no
+//! lookup waits for the read. It notes each read. A failed read keeps the
+//! old cookies.
 //!
 //! `clients` is left out for yt-dlp's default clients. A Prefetch child runs
 //! at nice 10. Answers come in the order lookups finish, not the order they
@@ -48,6 +54,14 @@ pub enum HelperError {
 type Answer = Result<String, HelperError>;
 type Pending = Arc<Mutex<HashMap<u64, oneshot::Sender<Answer>>>>;
 
+/// Something the helper wants in the debug log file, such as a cookie
+/// read. `warn` is set when something failed.
+#[derive(Debug, Clone)]
+pub struct Note {
+    pub warn: bool,
+    pub text: String,
+}
+
 /// A running helper. Dropping it kills the helper and its children close
 /// with it, as the helper exits when its stdin closes.
 pub struct Helper {
@@ -57,6 +71,7 @@ pub struct Helper {
     pending: Pending,
     gone: Arc<Mutex<Option<String>>>,
     next_id: AtomicU64,
+    notes: Mutex<Option<mpsc::UnboundedReceiver<Note>>>,
     _child: Child,
 }
 
@@ -105,8 +120,22 @@ impl Helper {
         });
         let pending: Pending = Arc::default();
         let gone = Arc::new(Mutex::new(None));
-        tokio::spawn(read_answers(stdout, pending.clone(), gone.clone(), stderr_tail));
-        Ok(Helper { version, lines, pending, gone, next_id: AtomicU64::new(1), _child: child })
+        let (notes_tx, notes) = mpsc::unbounded_channel();
+        tokio::spawn(read_answers(stdout, pending.clone(), gone.clone(), stderr_tail, notes_tx));
+        Ok(Helper {
+            version,
+            lines,
+            pending,
+            gone,
+            next_id: AtomicU64::new(1),
+            notes: Mutex::new(Some(notes)),
+            _child: child,
+        })
+    }
+
+    /// The helper's notes, from its start on. Only the first call gets them.
+    pub fn take_notes(&self) -> Option<mpsc::UnboundedReceiver<Note>> {
+        self.notes.lock().unwrap().take()
     }
 
     /// Why the helper is gone, once it is.
@@ -190,6 +219,7 @@ async fn read_answers(
     pending: Pending,
     gone: Arc<Mutex<Option<String>>>,
     stderr_tail: Arc<Mutex<Vec<String>>>,
+    notes: mpsc::UnboundedSender<Note>,
 ) {
     let reason = loop {
         let mut line = String::new();
@@ -200,6 +230,11 @@ async fn read_answers(
         let Ok(head) = serde_json::from_str::<serde_json::Value>(&line) else {
             break Some(format!("the helper said {:?}", line.trim()));
         };
+        for (key, warn) in [("log", false), ("warn", true)] {
+            if let Some(text) = head[key].as_str() {
+                let _ = notes.send(Note { warn, text: text.to_string() });
+            }
+        }
         let Some(id) = head["id"].as_u64() else { continue };
         let answer = if let Some(n) = head["bytes"].as_u64() {
             let mut body = vec![0; n as usize];
