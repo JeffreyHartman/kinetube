@@ -169,7 +169,37 @@ pub struct FoundTv {
     pub tv: Tv,
     /// The name set on the Roku, such as "Living Room".
     pub name: String,
-    /// The kinetube app is installed, so it can be a TV Player. Without
-    /// developer mode it cannot be.
-    pub has_app: bool,
+    /// Whether the kinetube app is installed, and if not, why.
+    pub app: KinetubeApp,
+}
+
+impl FoundTv {
+    /// The kinetube app is installed, so the Roku can be a TV Player.
+    pub fn has_app(&self) -> bool {
+        self.app == KinetubeApp::Installed
+    }
+}
+
+/// Whether a Roku has the kinetube app, and if not, why.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KinetubeApp {
+    Installed,
+    /// Developer mode is on, or the Roku does not say, but the app is not
+    /// there. A Roku OS update can remove it.
+    NotInstalled,
+    DeveloperModeOff,
+    /// ECP is set to Limited, so the Roku does not list its apps.
+    EcpLimited,
+}
+
+impl KinetubeApp {
+    /// How messages and the TV list name this state.
+    pub fn label(self) -> &'static str {
+        match self {
+            KinetubeApp::Installed => "kinetube app installed",
+            KinetubeApp::NotInstalled => "kinetube app not installed",
+            KinetubeApp::DeveloperModeOff => "developer mode off",
+            KinetubeApp::EcpLimited => "ECP set to Limited",
+        }
+    }
 }

@@ -378,8 +378,7 @@ impl Runtime {
                     report(&tx, LogKind::Info, "looking for Rokus on the network".into());
                     let found = kinetube::tv::discover(Duration::from_secs(3));
                     for f in &found {
-                        let app = if f.has_app { "kinetube app installed" } else { "developer mode off" };
-                        report(&tx, LogKind::Info, format!("found {} at {} ({app})", f.name, f.tv.address));
+                        report(&tx, LogKind::Info, format!("found {} at {} ({})", f.name, f.tv.address, f.app.label()));
                     }
                     let _ = tx.send(Msg::TvsFound(found));
                 });

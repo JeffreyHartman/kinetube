@@ -1,9 +1,9 @@
 //! The TV Player over ECP, checked against a fake Roku HTTP server on a
 //! local port. Each test checks the exact requests the TV gets.
 
-use kinetube::domain::{Mode, Play, Tv};
+use kinetube::domain::{KinetubeApp, Mode, Play, Tv};
 use kinetube::player::Status;
-use kinetube::tv::TvPlayer;
+use kinetube::tv::{kinetube_app, TvPlayer};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpListener;
@@ -270,12 +270,36 @@ fn a_saved_tv_that_does_not_answer_or_is_another_device_fails_to_connect() {
     assert!(TvPlayer::connect(&gone).is_err());
 }
 
+/// A `query/device-info` reply with `developer-enabled` and
+/// `ecp-setting-mode` set as on the real TV.
+fn roku_info(developer: &str, ecp: &str) -> String {
+    format!("<device-info>\n\t<serial-number>{SERIAL}</serial-number>\n\t<ecp-setting-mode>{ecp}</ecp-setting-mode>\n\t<developer-enabled>{developer}</developer-enabled>\n</device-info>\n")
+}
+
 #[test]
-fn the_apps_query_tells_whether_the_kinetube_app_is_installed() {
-    let apps = "<apps>\n\t<app id=\"12\" type=\"appl\" version=\"5.1.0\">Netflix</app>\n\t<app id=\"dev\" type=\"appl\" version=\"0.2.1\">kinetube</app>\n</apps>\n";
-    assert!(kinetube::tv::has_kinetube_app(apps));
-    assert!(!kinetube::tv::has_kinetube_app("<apps>\n\t<app id=\"dev\" type=\"appl\" version=\"1.0.0\">Some other test app</app>\n</apps>\n"));
-    assert!(!kinetube::tv::has_kinetube_app("ECP command not allowed in Limited mode."));
+fn device_info_and_the_apps_query_tell_why_a_roku_has_no_kinetube_app() {
+    let with_app = "<apps>\n\t<app id=\"12\" type=\"appl\" version=\"5.1.0\">Netflix</app>\n\t<app id=\"dev\" type=\"appl\" version=\"0.2.1\">kinetube</app>\n</apps>\n";
+    let other_dev_app = "<apps>\n\t<app id=\"dev\" type=\"appl\" version=\"1.0.0\">Some other test app</app>\n</apps>\n";
+    let no_dev_app = "<apps>\n\t<app id=\"12\" type=\"appl\" version=\"5.1.0\">Netflix</app>\n</apps>\n";
+    let on = roku_info("true", "enabled");
+    assert_eq!(kinetube_app(&on, Some(with_app)), KinetubeApp::Installed);
+    assert_eq!(kinetube_app(&on, Some(other_dev_app)), KinetubeApp::NotInstalled);
+    assert_eq!(kinetube_app(&on, Some(no_dev_app)), KinetubeApp::NotInstalled, "developer mode on, app removed");
+    assert_eq!(kinetube_app(&roku_info("false", "enabled"), Some(no_dev_app)), KinetubeApp::DeveloperModeOff);
+    assert_eq!(
+        kinetube_app(&roku_info("true", "limited"), Some("ECP command not allowed in Limited mode.")),
+        KinetubeApp::EcpLimited
+    );
+    assert_eq!(kinetube_app(&on, None), KinetubeApp::NotInstalled, "the apps query failed");
+    assert_eq!(kinetube_app(&device_info(SERIAL), Some(no_dev_app)), KinetubeApp::NotInstalled, "an older Roku that does not report developer mode");
+}
+
+#[test]
+fn each_reason_has_one_label() {
+    assert_eq!(KinetubeApp::Installed.label(), "kinetube app installed");
+    assert_eq!(KinetubeApp::NotInstalled.label(), "kinetube app not installed");
+    assert_eq!(KinetubeApp::DeveloperModeOff.label(), "developer mode off");
+    assert_eq!(KinetubeApp::EcpLimited.label(), "ECP set to Limited");
 }
 
 /// A `query/media-player` reply captured from the real TV at the end of a

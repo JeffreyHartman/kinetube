@@ -3,7 +3,7 @@
 //! up in ECP as the app with ID `dev`. Blocking: call from a thread of its
 //! own or `spawn_blocking`.
 
-use crate::domain::{FoundTv, Play, Tv};
+use crate::domain::{FoundTv, KinetubeApp, Play, Tv};
 use crate::player::Status;
 use anyhow::{Context, Result, bail};
 use std::time::Duration;
@@ -235,8 +235,7 @@ impl TvPlayer {
 
 /// Scan the home network for Rokus: an SSDP M-SEARCH for `roku:ecp`, then
 /// for each answer its name and whether the kinetube app is installed.
-/// Answers that come within `wait` count. A Roku without developer mode, or
-/// with ECP set to Limited, has no kinetube app.
+/// Answers that come within `wait` count.
 pub fn discover(wait: Duration) -> Vec<FoundTv> {
     let mut found: Vec<FoundTv> = vec![];
     for address in ssdp_addresses(wait) {
@@ -251,15 +250,29 @@ pub fn discover(wait: Duration) -> Vec<FoundTv> {
             .find_map(|t| tag_text(&info, t).filter(|n| !n.is_empty()))
             .unwrap_or("Roku")
             .to_string();
-        let has_app = ecp.get("/query/apps").is_ok_and(|xml| has_kinetube_app(&xml));
-        found.push(FoundTv { tv: Tv { address, serial: serial.to_string() }, name, has_app });
+        let apps = ecp.get("/query/apps").ok();
+        let app = kinetube_app(&info, apps.as_deref());
+        found.push(FoundTv { tv: Tv { address, serial: serial.to_string() }, name, app });
     }
     found
 }
 
-/// The `query/apps` reply lists the sideloaded kinetube app.
-pub fn has_kinetube_app(apps: &str) -> bool {
-    apps.split("<app ").skip(1).any(|a| a.contains("id=\"dev\"") && a.contains(">kinetube</app>"))
+/// Whether a Roku has the kinetube app, from its `query/device-info` reply
+/// and its `query/apps` reply (`None` if that query failed). A Roku that
+/// does not report `developer-enabled` counts as developer mode on.
+pub fn kinetube_app(device_info: &str, apps: Option<&str>) -> KinetubeApp {
+    let listed = apps.is_some_and(|apps| {
+        apps.split("<app ").skip(1).any(|a| a.contains("id=\"dev\"") && a.contains(">kinetube</app>"))
+    });
+    if listed {
+        KinetubeApp::Installed
+    } else if tag_text(device_info, "developer-enabled") == Some("false") {
+        KinetubeApp::DeveloperModeOff
+    } else if tag_text(device_info, "ecp-setting-mode") == Some("limited") {
+        KinetubeApp::EcpLimited
+    } else {
+        KinetubeApp::NotInstalled
+    }
 }
 
 /// The `host:port` of every Roku that answers an SSDP search.

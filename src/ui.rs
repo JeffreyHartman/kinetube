@@ -275,10 +275,10 @@ fn draw_tvs(f: &mut Frame, app: &App, th: &Palette) {
         .iter()
         .enumerate()
         .map(|(i, t)| {
-            let name = if t.has_app {
+            let name = if t.has_app() {
                 Span::raw(t.name.clone())
             } else {
-                Span::styled(format!("{}  developer mode off", t.name), th.dim())
+                Span::styled(format!("{}  {}", t.name, t.app.label()), th.dim())
             };
             picker_row(th, i == app.tv_cursor(), Some(&t.tv.serial) == now, vec![name])
         })

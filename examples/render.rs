@@ -8,7 +8,7 @@ use ratatui::backend::TestBackend;
 use std::collections::HashMap;
 use kinetube::app::{App, Key, LogKind, Msg, PlayerId, Saved};
 use kinetube::look::Layout;
-use kinetube::domain::{Feed, FoundTv, Tv};
+use kinetube::domain::{Feed, FoundTv, KinetubeApp, Tv};
 use kinetube::player::Status;
 use kinetube::ui::{self, View};
 
@@ -109,9 +109,9 @@ fn main() {
     tv_app.update(Msg::Key(Key::Char('t')));
     show("TV list, scanning", &tv_app);
     tv_app.update(Msg::TvsFound(vec![
-        FoundTv { tv: Tv { address: "192.168.1.130:8060".into(), serial: "X0EXPRESS".into() }, name: "Roku Express".into(), has_app: false },
-        FoundTv { tv: living_room, name: "Living Room".into(), has_app: true },
-        FoundTv { tv: Tv { address: "192.168.1.180:8060".into(), serial: "X0BEDROOM".into() }, name: "Bedroom".into(), has_app: true },
+        FoundTv { tv: Tv { address: "192.168.1.130:8060".into(), serial: "X0EXPRESS".into() }, name: "Roku Express".into(), app: KinetubeApp::NotInstalled },
+        FoundTv { tv: living_room, name: "Living Room".into(), app: KinetubeApp::Installed },
+        FoundTv { tv: Tv { address: "192.168.1.180:8060".into(), serial: "X0BEDROOM".into() }, name: "Bedroom".into(), app: KinetubeApp::Installed },
     ]));
     tv_app.update(Msg::Key(Key::Char('j')));
     show("TV list, Bedroom highlighted, Roku Express greyed out", &tv_app);

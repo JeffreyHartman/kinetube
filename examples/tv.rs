@@ -56,10 +56,10 @@ async fn main() -> anyhow::Result<()> {
     let found = tokio::task::spawn_blocking(|| tv::discover(Duration::from_secs(3))).await?;
     println!("Scan: {} Roku(s) in {:.1?}", found.len(), t.elapsed());
     for f in &found {
-        let app = if f.has_app { "kinetube app installed" } else { "developer mode off" };
+        let app = f.app.label();
         println!("  {} at {} (serial {}): {app}", f.name, f.tv.address, f.tv.serial);
     }
-    let Some(chosen) = found.iter().find(|f| f.has_app) else {
+    let Some(chosen) = found.iter().find(|f| f.has_app()) else {
         anyhow::bail!("No Roku with the kinetube app answered");
     };
 

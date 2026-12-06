@@ -30,7 +30,7 @@
 
 **Roku**: a Roku device on the home network, as a scan finds it. Messages about a scan say Roku, because a Roku is not a TV to kinetube until it has the kinetube app.
 
-**TV**: a Roku with the kinetube app installed (developer mode on). Only a TV can run a TV Player. A Roku without the app shows as "developer mode off".
+**TV**: a Roku with the kinetube app installed (developer mode on). Only a TV can run a TV Player. A Roku without the app shows why: "developer mode off", "ECP set to Limited", or "kinetube app not installed" when developer mode is on but the app is gone (a Roku OS update can remove it).
 
 **TV Player**: a Player on a TV on the home network. It plays only Watch. When kinetube quits, the TV finishes the Video it is on and plays nothing after it.
 

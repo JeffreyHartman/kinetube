@@ -1604,7 +1604,7 @@ fn the_picker_knows_how_tall_the_playing_video_goes() {
 
 // ---- the TV Player -----------------------------------------------------------
 
-use kinetube::domain::FoundTv;
+use kinetube::domain::{FoundTv, KinetubeApp};
 
 fn living_room() -> Tv {
     Tv { address: "192.168.1.172:8060".into(), serial: "X026009ABC12".into() }
@@ -1725,11 +1725,13 @@ fn an_exited_tv_app_keeps_the_queue_and_the_next_play_starts_it_again() {
 }
 
 fn found(tv: Tv, name: &str, has_app: bool) -> FoundTv {
-    FoundTv { tv, name: name.into(), has_app }
+    let app = if has_app { KinetubeApp::Installed } else { KinetubeApp::DeveloperModeOff };
+    FoundTv { tv, name: name.into(), app }
 }
 
 fn express() -> FoundTv {
-    found(Tv { address: "192.168.1.130:8060".into(), serial: "X0EXPRESS".into() }, "Roku Express", false)
+    let tv = Tv { address: "192.168.1.130:8060".into(), serial: "X0EXPRESS".into() };
+    FoundTv { tv, name: "Roku Express".into(), app: KinetubeApp::NotInstalled }
 }
 
 #[test]
@@ -1746,7 +1748,7 @@ fn a_scan_without_a_tv_with_the_app_says_so_in_the_log() {
     let mut app = all_resolved();
     press(&mut app, "t");
     assert_eq!(app.update(Msg::TvsFound(vec![express()])), vec![]);
-    assert_eq!(last_log(&app), "No Roku with the kinetube app answered (Roku Express: developer mode off)");
+    assert_eq!(last_log(&app), "No Roku with the kinetube app answered (Roku Express: kinetube app not installed)");
     assert_eq!(app.update(Msg::TvsFound(vec![])), vec![], "nobody waits for a second scan");
 }
 
@@ -1821,7 +1823,7 @@ fn a_roku_without_the_app_cannot_be_picked() {
     assert_eq!(app.tv_cursor(), 0, "the Roku Express row");
     assert_eq!(key(&mut app, Key::Enter), vec![]);
     assert_eq!(app.input_mode(), InputMode::Tvs, "the list stays open");
-    assert_eq!(app.message(), Some("Roku Express: developer mode off"));
+    assert_eq!(app.message(), Some("Roku Express: kinetube app not installed"));
     assert_eq!(app.saved_tv(), Some(&living_room()));
 }
 

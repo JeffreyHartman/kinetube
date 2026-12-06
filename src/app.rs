@@ -1623,13 +1623,13 @@ impl App {
         if self.message.as_deref() == Some("Looking for the TV…") {
             self.message = None;
         }
-        let with_app = || found.iter().filter(|f| f.has_app);
+        let with_app = || found.iter().filter(|f| f.has_app());
         let pick = with_app()
             .find(|f| wait.prefer.as_ref() == Some(&f.tv.serial))
             .or_else(|| with_app().next());
         let Some(pick) = pick else {
             let without: Vec<String> =
-                found.iter().map(|f| format!("{}: developer mode off", f.name)).collect();
+                found.iter().map(|f| format!("{}: {}", f.name, f.app.label())).collect();
             let mut text = "No Roku with the kinetube app answered".to_string();
             if !without.is_empty() {
                 text.push_str(&format!(" ({})", without.join(", ")));
@@ -1674,7 +1674,7 @@ impl App {
         self.tv_cursor = found
             .iter()
             .position(|f| Some(&f.tv.serial) == now)
-            .or_else(|| found.iter().position(|f| f.has_app))
+            .or_else(|| found.iter().position(|f| f.has_app()))
             .unwrap_or(0);
         self.tv_list = Some(found);
     }
@@ -1687,8 +1687,8 @@ impl App {
                 let Some(pick) = self.tv_list.as_ref().and_then(|l| l.get(self.tv_cursor)) else {
                     return vec![];
                 };
-                if !pick.has_app {
-                    self.message = Some(format!("{}: developer mode off", pick.name));
+                if !pick.has_app() {
+                    self.message = Some(format!("{}: {}", pick.name, pick.app.label()));
                     return vec![];
                 }
                 let (name, tv) = (pick.name.clone(), pick.tv.clone());
