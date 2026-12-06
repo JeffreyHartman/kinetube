@@ -449,15 +449,42 @@ fn enter_before_the_stream_is_known_plays_when_it_arrives() {
     );
 }
 
+/// The Prefetch runs at nice 10, so a play races a normal-priority lookup
+/// against it (ADR 0006).
 #[test]
-fn enter_during_a_prefetch_waits_for_it_instead_of_asking_twice() {
+fn enter_during_a_prefetch_races_a_lookup_against_it() {
     let mut app = home_loaded();
     tick(&mut app, PREFETCH_REST);
+    assert_eq!(key(&mut app, Key::Enter), vec![Effect::Resolve("a1".into())]);
+}
+
+#[test]
+fn a_second_play_during_a_raced_prefetch_asks_nothing_more() {
+    let mut app = home_loaded();
+    tick(&mut app, PREFETCH_REST);
+    key(&mut app, Key::Enter);
+    assert_eq!(key(&mut app, Key::Enter), vec![], "the play lookup already runs");
+    assert_eq!(press(&mut app, "P"), vec![]);
+}
+
+#[test]
+fn a_play_waiting_on_a_play_lookup_asks_nothing_more() {
+    let mut app = home_loaded();
+    assert_eq!(key(&mut app, Key::Enter), vec![Effect::Resolve("a1".into())]);
     assert_eq!(key(&mut app, Key::Enter), vec![]);
+}
+
+#[test]
+fn the_one_answer_to_a_raced_prefetch_plays_the_waiting_video_once() {
+    let mut app = home_loaded();
+    tick(&mut app, PREFETCH_REST);
+    key(&mut app, Key::Enter);
     assert_eq!(
         resolve_ok(&mut app, "a1"),
         vec![start(P1, "a1", "Lofi beats to study to", Mode::Watch)]
     );
+    app.update(Msg::PlayerStarted { player: P1, result: Ok(()) });
+    assert_eq!(resolves(tick(&mut app, 1)), vec![], "nothing is left to look up");
 }
 
 #[test]
@@ -1850,7 +1877,11 @@ fn old_streams_and_the_bedroom_tv_picked() -> (App, Vec<Effect>) {
 #[test]
 fn switching_tvs_on_an_old_stream_looks_it_up_first_and_the_old_tv_plays_on() {
     let (mut app, fx) = old_streams_and_the_bedroom_tv_picked();
-    assert_eq!(fx, vec![Effect::SaveTv(bedroom())], "it waits for the Prefetch that started when b2's Stream got old");
+    assert_eq!(
+        fx,
+        vec![Effect::SaveTv(bedroom()), Effect::Resolve("b2".into())],
+        "it races the Prefetch that started when b2's Stream got old"
+    );
     assert_eq!(app.active_player(), Some(P1), "the old TV plays on during the lookup");
     assert_eq!(app.queue_playing_row(), Some(0));
     at(&mut app, P1, "b2", Mode::Watch, 50.0);

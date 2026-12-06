@@ -420,6 +420,8 @@ pub struct App {
     failed: HashMap<String, String>,
     in_flight: HashSet<String>,
     prefetching: Option<String>,
+    /// The Prefetch a play has raced a normal-priority lookup against.
+    raced: Option<String>,
     /// Details from the watch page. `Err` falls back to the Stream lookup's.
     fetched_details: HashMap<String, Result<Details, String>>,
     details_in_flight: HashSet<String>,
@@ -502,6 +504,7 @@ impl App {
             failed: HashMap::new(),
             in_flight: HashSet::new(),
             prefetching: None,
+            raced: None,
             fetched_details: HashMap::new(),
             details_in_flight: HashSet::new(),
             pending_now: vec![],
@@ -1182,6 +1185,7 @@ impl App {
         }
         let id = self.prefetching.take()?;
         self.in_flight.remove(&id);
+        self.raced.take_if(|r| *r == id);
         Some(Effect::CancelPrefetch(id))
     }
 
@@ -1216,8 +1220,18 @@ impl App {
         self.lookup(id)
     }
 
+    /// Look up a Video a play waits for. A running Prefetch of it is at
+    /// nice 10, so a normal-priority lookup races it once (ADR 0006); the
+    /// runtime sends back one `Msg::Resolved` for both.
     fn lookup(&mut self, id: String) -> Vec<Effect> {
-        if self.in_flight.insert(id.clone()) { vec![Effect::Resolve(id)] } else { vec![] }
+        if self.in_flight.insert(id.clone()) {
+            return vec![Effect::Resolve(id)];
+        }
+        if self.prefetching.as_ref() == Some(&id) && self.raced.as_ref() != Some(&id) {
+            self.raced = Some(id.clone());
+            return vec![Effect::Resolve(id)];
+        }
+        vec![]
     }
 
     fn on_resolved(&mut self, id: String, result: Result<Resolved, String>) -> Vec<Effect> {
@@ -1225,6 +1239,7 @@ impl App {
         if self.prefetching.as_deref() == Some(id.as_str()) {
             self.prefetching = None;
         }
+        self.raced.take_if(|r| *r == id);
         let queue_waited = self.queue_waits_for.as_deref() == Some(id.as_str());
         match result {
             Ok(r) => {
