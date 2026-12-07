@@ -120,7 +120,7 @@ pub enum Effect {
     /// Remember the Look for the next run.
     SaveLook(Look),
     /// Remember the Queue for the next run. Sent after every Queue change.
-    SaveQueue(Vec<QueueEntry>),
+    SaveQueue(Vec<QueueEntry>, usize),
     /// Remember the Quality for the next run.
     SaveQuality(Quality),
     /// Remember the chosen TV for the next run.
@@ -392,6 +392,8 @@ struct TvWait {
 pub struct Saved {
     pub look: Look,
     pub queue: Vec<QueueEntry>,
+    /// The Current entry, as a row counted from 0.
+    pub current: usize,
     pub quality: Quality,
     /// The TV chosen last time.
     pub tv: Option<Tv>,
@@ -475,7 +477,8 @@ impl App {
     /// Start with the Look and Queue saved by an earlier run. The Queue
     /// waits on the Queue tab; it does not start playing.
     pub fn with_saved(saved: Saved) -> (App, Vec<Effect>) {
-        let Saved { look, queue, quality, tv } = saved;
+        let Saved { look, queue, current, quality, tv } = saved;
+        let queue_len = queue.len();
         let lists = Tab::ALL
             .iter()
             .map(|t| {
@@ -513,7 +516,7 @@ impl App {
             pending_now: vec![],
             queue,
             queue_unsaved: false,
-            queue_row: 0,
+            queue_row: current.min(queue_len),
             playing: Playing::Nothing,
             queue_waits_for: None,
             quality_restart: None,
@@ -714,9 +717,11 @@ impl App {
     // ---- write side -----------------------------------------------------
 
     pub fn update(&mut self, msg: Msg) -> Vec<Effect> {
+        let row_before = self.queue_row;
         let mut fx = self.handle(msg);
-        if std::mem::take(&mut self.queue_unsaved) {
-            fx.push(Effect::SaveQueue(self.queue.clone()));
+        // Every change to the Queue or to its Current entry ends with a save.
+        if std::mem::take(&mut self.queue_unsaved) || self.queue_row != row_before {
+            fx.push(Effect::SaveQueue(self.queue.clone(), self.queue_row));
         }
         fx
     }

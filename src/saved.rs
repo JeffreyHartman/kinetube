@@ -12,7 +12,8 @@
 //! number or text is empty. Tabs and line breaks in text become spaces, so a
 //! line always has exactly the eight fields up to `title`. Fields after
 //! `title` are optional and ignored when unknown, so a newer kinetube can add
-//! one without breaking an older file. `resume` is the seconds where a
+//! one without breaking an older file. A first line `current = N` gives the
+//! row of the Current entry; a file without it reads with row 1. `resume` is the seconds where a
 //! half-watched Video starts next time; empty or missing means the beginning.
 
 use crate::domain::{Mode, Quality, QueueEntry, Tv, Video};
@@ -54,9 +55,12 @@ pub fn parse_tv(text: &str) -> Option<Tv> {
     Some(Tv { address: field("address")?, serial: field("serial")? })
 }
 
-/// The Queue as saved text.
-pub fn queue_text(queue: &[QueueEntry]) -> String {
-    let mut out = String::new();
+/// The Queue as saved text, led by a `current = N` line: the row number
+/// (from 1) of the Current entry. `current` counts rows from 0 and can be
+/// one past the last row, where a Queue that ran out stopped. An older
+/// kinetube skips the line, because it has no tabs.
+pub fn queue_text(queue: &[QueueEntry], current: usize) -> String {
+    let mut out = format!("current = {}\n", current + 1);
     for QueueEntry { video: v, mode, resume } in queue {
         let fields = [
             mode_name(*mode).to_string(),
@@ -79,6 +83,17 @@ pub fn queue_text(queue: &[QueueEntry]) -> String {
 /// a missing or damaged file gives an empty Queue and never fails.
 pub fn parse_queue(text: &str) -> Vec<QueueEntry> {
     text.lines().filter_map(parse_entry).collect()
+}
+
+/// Read the Current entry of a saved Queue, as a row counted from 0. A file
+/// with no record, or a record that is damaged or past one after the last
+/// row, gives row 1 (0). It never fails.
+pub fn parse_current(text: &str) -> usize {
+    let rows = parse_queue(text).len();
+    value(text, "current")
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|n| (1..=rows + 1).contains(n))
+        .map_or(0, |n| n - 1)
 }
 
 fn parse_entry(line: &str) -> Option<QueueEntry> {

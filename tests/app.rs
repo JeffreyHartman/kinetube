@@ -323,7 +323,7 @@ fn ended(app: &mut App, player: PlayerId, id: &str, mode: Mode) -> Vec<Effect> {
 
 /// `fx` without the Queue saves, for tests about what plays.
 fn no_saves(fx: Vec<Effect>) -> Vec<Effect> {
-    fx.into_iter().filter(|e| !matches!(e, Effect::SaveQueue(_))).collect()
+    fx.into_iter().filter(|e| !matches!(e, Effect::SaveQueue(..))).collect()
 }
 
 fn queue_ids(app: &App) -> Vec<String> {
@@ -1141,7 +1141,7 @@ fn enter_on_a_queue_row_starts_the_queue_at_that_row() {
     let mut app = queue_b2_c3_while_a1_plays();
     press(&mut app, "5jj");
     assert_eq!(app.cursor(), 2);
-    assert_eq!(key(&mut app, Key::Enter), vec![load(P1, "c3", "Synthwave for coding", Mode::Watch)]);
+    assert_eq!(no_saves(key(&mut app, Key::Enter)), vec![load(P1, "c3", "Synthwave for coding", Mode::Watch)]);
     assert_eq!(app.queue_playing_row(), Some(2));
     assert_eq!(
         no_saves(ended(&mut app, P1, "c3", Mode::Watch)),
@@ -1440,7 +1440,7 @@ fn quitting_saves_where_the_playing_queue_video_stopped() {
     let saved: Vec<_> = fx
         .iter()
         .filter_map(|e| match e {
-            Effect::SaveQueue(q) => Some(q.iter().map(|e| e.resume).collect::<Vec<_>>()),
+            Effect::SaveQueue(q, _) => Some(q.iter().map(|e| e.resume).collect::<Vec<_>>()),
             _ => None,
         })
         .collect();
@@ -1464,7 +1464,7 @@ fn ctrl_c_quits_and_saves_like_q() {
 fn saves(fx: &[Effect]) -> Vec<Vec<String>> {
     fx.iter()
         .filter_map(|e| match e {
-            Effect::SaveQueue(q) => Some(q.iter().map(|e| e.video.id.clone()).collect()),
+            Effect::SaveQueue(q, _) => Some(q.iter().map(|e| e.video.id.clone()).collect()),
             _ => None,
         })
         .collect()
@@ -1484,13 +1484,11 @@ fn every_queue_change_saves_the_queue() {
 }
 
 #[test]
-fn moving_and_playing_without_a_queue_change_saves_nothing() {
+fn moving_the_cursor_without_a_queue_change_saves_nothing() {
     let mut app = queue_b2_c3_while_a1_plays();
     let mut fx = press(&mut app, "5jk");
     fx.extend(tick(&mut app, 50));
-    fx.extend(key(&mut app, Key::Enter));
     fx.extend(press(&mut app, "1j"));
-    fx.extend(key(&mut app, Key::Enter));
     assert_eq!(saves(&fx), Vec::<Vec<String>>::new());
 }
 
@@ -1545,7 +1543,7 @@ fn clearing_the_playing_queue_lets_its_video_finish_then_stops() {
     let mut app = all_resolved();
     press(&mut app, "aja"); // a1 plays from the Queue; b2
     app.update(Msg::PlayerStarted { player: P1, result: Ok(()) });
-    assert_eq!(press(&mut app, "5Cy"), vec![Effect::SaveQueue(vec![])], "a1 plays on");
+    assert_eq!(press(&mut app, "5Cy"), vec![Effect::SaveQueue(vec![], 0)], "a1 plays on");
     assert_eq!(ended(&mut app, P1, "a1", Mode::Watch), vec![]);
     let fx = press(&mut app, "1ka");
     assert!(fx.contains(&load(P1, "a1", "Lofi beats to study to", Mode::Watch)), "nothing plays, so a starts the new Queue");
@@ -1561,7 +1559,7 @@ fn keeping_a_resume_position_saves_the_queue() {
     press(&mut app, "j");
     let fx = key(&mut app, Key::Enter); // c3 goes in at a1's row; a1 stops at 61.5
     let saved: Vec<_> = fx.iter().filter_map(|e| match e {
-        Effect::SaveQueue(q) => Some(q.iter().map(|e| (e.video.id.clone(), e.resume)).collect::<Vec<_>>()),
+        Effect::SaveQueue(q, _) => Some(q.iter().map(|e| (e.video.id.clone(), e.resume)).collect::<Vec<_>>()),
         _ => None,
     }).collect();
     assert_eq!(saved, vec![vec![("c3".to_string(), None), ("a1".to_string(), Some(61.5)), ("b2".to_string(), None)]]);
@@ -1836,7 +1834,7 @@ fn t_starts_a_tv_player_on_the_saved_tv_and_makes_it_active() {
     app.update(Msg::PlayerStarted { player: P1, result: Ok(()) });
     press(&mut app, "j");
     assert_eq!(no_saves(press(&mut app, "a")), vec![], "the TV plays a1, so b2 waits in the Queue");
-    assert_eq!(key(&mut app, Key::Enter), vec![load(P1, "b2", "Rainy jazz cafe", Mode::Watch)], "Enter goes to the TV");
+    assert_eq!(no_saves(key(&mut app, Key::Enter)), vec![load(P1, "b2", "Rainy jazz cafe", Mode::Watch)], "Enter goes to the TV");
 }
 
 #[test]
@@ -2372,4 +2370,52 @@ fn capital_c_while_a_video_plays_sends_nothing_to_the_player_and_nothing_follows
     let mut app = queue_b2_c3_while_a1_plays();
     assert_eq!(no_saves(press(&mut app, "5Cy")), vec![]);
     assert_eq!(no_saves(ended(&mut app, P1, "a1", Mode::Watch)), vec![], "the Video ended, nothing follows");
+}
+
+// ---- the Current entry is saved with the Queue (#32) -------------------------
+
+/// The Current entry rows among the Queue saves in `fx`.
+fn saved_currents(fx: &[Effect]) -> Vec<usize> {
+    fx.iter().filter_map(|e| if let Effect::SaveQueue(_, current) = e { Some(*current) } else { None }).collect()
+}
+
+#[test]
+fn skipping_with_no_position_saves_the_new_current_entry() {
+    let mut app = all_resolved();
+    press(&mut app, "aja"); // the Queue: a1 (playing), b2
+    app.update(Msg::PlayerStarted { player: P1, result: Ok(()) });
+    let fx = press(&mut app, "n"); // no Now Playing position: no row changes
+    assert_eq!(saved_currents(&fx), vec![1]);
+}
+
+#[test]
+fn every_change_to_the_current_entry_saves_it() {
+    let mut app = all_resolved();
+    press(&mut app, "ajaja"); // a1 plays; b2, c3 follow
+    app.update(Msg::PlayerStarted { player: P1, result: Ok(()) });
+    press(&mut app, "5");
+    // Enter on a Queue row plays it where it stands: no row moves, the Current entry does.
+    assert_eq!(saved_currents(&press(&mut app, "jj")), Vec::<usize>::new(), "the cursor alone saves nothing");
+    assert_eq!(saved_currents(&key(&mut app, Key::Enter)), vec![2]);
+    // J moves the Current entry's row, and it stays with its Video.
+    assert_eq!(saved_currents(&press(&mut app, "K")), vec![1]);
+    // The Video ends: its entry leaves, and the next row becomes the Current entry.
+    let fx = ended(&mut app, P1, "c3", Mode::Watch);
+    assert_eq!(saved_currents(&fx).last(), Some(&1));
+}
+
+#[test]
+fn a_saved_queue_with_its_current_entry_on_row_3_starts_there() {
+    let queue = vec![
+        QueueEntry { video: video("a1", "One", "Chan"), mode: Mode::Watch, resume: None },
+        QueueEntry { video: video("b2", "Two", "Chan"), mode: Mode::Watch, resume: None },
+        QueueEntry { video: video("c3", "Three", "Chan"), mode: Mode::Watch, resume: Some(12.0) },
+    ];
+    let (mut app, fx) = App::with_saved(Saved { queue, current: 2, ..Default::default() });
+    assert_eq!(fx, vec![Effect::LoadFeed(Feed::Home)], "nothing plays and nothing is saved");
+    assert_eq!(app.current_entry(), Some(2));
+    press(&mut app, "5");
+    assert_eq!(app.tab(), Tab::Queue);
+    assert_eq!(app.cursor(), 2, "the Queue tab opens on the Current entry");
+    assert_eq!(no_saves(key(&mut app, Key::Enter)), vec![Effect::Resolve("c3".into())]);
 }
