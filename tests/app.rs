@@ -979,7 +979,8 @@ fn enter_with_the_queue_stopped_plays_the_video_then_stops_with_the_next_row_cur
 fn n_during_an_enter_video_stops_the_player_if_the_queue_was_not_playing() {
     let mut app = a1_played_with_a_saved_queue();
     assert_eq!(no_saves(press(&mut app, "n")), vec![Effect::Stop(P1)]);
-    assert_eq!(queue_ids(&app), vec!["b2", "c3"]);
+    assert_eq!(queue_ids(&app), vec!["a1", "b2", "c3"], "the skipped a1 stays");
+    assert_eq!(app.current_entry(), Some(1), "b2 plays when the Queue starts again");
     assert_eq!(press(&mut app, "n"), vec![], "nothing plays any more");
 }
 
@@ -1029,7 +1030,7 @@ fn t_on_a_queued_video_plays_its_queue_entry_on_the_tv() {
     assert_eq!(fx, vec![Effect::StartTvPlayer { player: P1, tv: living_room(), play: Play { stream: stream("a1", Mode::Watch), title: "Lofi beats to study to".into(), mode: Mode::Watch, start: Some(40.0) } }]);
     app.update(Msg::PlayerStarted { player: P1, result: Ok(()) });
     assert_eq!(no_saves(press(&mut app, "n")), vec![load(P1, "b2", "Rainy jazz cafe", Mode::Watch)]);
-    assert_eq!(queue_ids(&app), vec!["b2"]);
+    assert_eq!(queue_ids(&app), vec!["a1", "b2"]);
 }
 
 #[test]
@@ -1072,12 +1073,45 @@ fn the_end_is_reported_once_per_video() {
 }
 
 #[test]
-fn n_skips_a_queue_video_which_leaves_the_queue() {
+fn n_keeps_the_skipped_entry_with_its_resume_position_and_plays_the_next_row() {
+    let mut app = all_resolved();
+    press(&mut app, "aja"); // the Queue: a1 (playing), b2
+    app.update(Msg::PlayerStarted { player: P1, result: Ok(()) });
+    at(&mut app, P1, "a1", Mode::Watch, 61.5);
+    assert_eq!(no_saves(press(&mut app, "n")), vec![load(P1, "b2", "Rainy jazz cafe", Mode::Watch)]);
+    assert_eq!(queue_ids(&app), vec!["a1", "b2"], "a1 stays in its row");
+    assert_eq!(app.queue()[0].resume, Some(61.5));
+    assert_eq!(app.current_entry(), Some(1));
+    assert_eq!(app.queue_playing_row(), Some(1));
+}
+
+/// a1 skipped at 61.5 s; the Queue: a1, b2 (playing).
+fn a1_skipped_at_61_5() -> App {
     let mut app = all_resolved();
     press(&mut app, "aja");
     app.update(Msg::PlayerStarted { player: P1, result: Ok(()) });
-    assert_eq!(no_saves(press(&mut app, "n")), vec![load(P1, "b2", "Rainy jazz cafe", Mode::Watch)]);
-    assert_eq!(queue_ids(&app), vec!["b2"]);
+    at(&mut app, P1, "a1", Mode::Watch, 61.5);
+    press(&mut app, "n");
+    app
+}
+
+#[test]
+fn enter_on_a_skipped_entry_plays_it_from_its_resume_position() {
+    let mut app = a1_skipped_at_61_5();
+    press(&mut app, "5kk");
+    assert_eq!(
+        no_saves(key(&mut app, Key::Enter)),
+        vec![load_at(P1, "a1", "Lofi beats to study to", Mode::Watch, 61.5)]
+    );
+    assert_eq!(app.queue_playing_row(), Some(0));
+}
+
+#[test]
+fn after_a_skip_a_video_that_ends_still_leaves_the_queue() {
+    let mut app = a1_skipped_at_61_5();
+    assert_eq!(no_saves(ended(&mut app, P1, "b2", Mode::Watch)), vec![], "b2 was the last row: the Player stops");
+    assert_eq!(queue_ids(&app), vec!["a1"], "b2 ended and left; the skipped a1 stays");
+    assert_eq!(app.queue()[0].resume, Some(61.5));
 }
 
 #[test]
@@ -1119,12 +1153,14 @@ fn enter_on_a_queue_row_starts_the_queue_at_that_row() {
 }
 
 #[test]
-fn n_on_the_last_queue_row_stops_the_player() {
+fn n_on_the_last_queue_row_stops_the_player_and_keeps_every_entry() {
     let mut app = queue_b2_c3_while_a1_plays();
     press(&mut app, "5jj");
     key(&mut app, Key::Enter); // the Queue plays c3, its last row
     assert_eq!(no_saves(press(&mut app, "n")), vec![Effect::Stop(P1)]);
-    assert_eq!(queue_ids(&app), vec!["a1", "b2"]);
+    assert_eq!(queue_ids(&app), vec!["a1", "b2", "c3"]);
+    assert_eq!(app.queue_playing_row(), None);
+    assert_eq!(app.current_entry(), None, "the Queue ran past its last row");
 }
 
 #[test]
@@ -1266,24 +1302,18 @@ fn starting_the_queue_at_another_row_keeps_the_stopped_videos_position() {
 }
 
 #[test]
-fn a_video_that_ended_or_was_skipped_leaves_no_position_behind() {
+fn a_video_that_ended_leaves_no_position_behind() {
     let mut app = all_resolved();
     press(&mut app, "aja"); // the Queue: a1 (playing), b2
     app.update(Msg::PlayerStarted { player: P1, result: Ok(()) });
     at(&mut app, P1, "a1", Mode::Watch, 61.5);
     ended(&mut app, P1, "a1", Mode::Watch); // b2 plays
-    at(&mut app, P1, "b2", Mode::Watch, 30.0);
-    assert_eq!(no_saves(press(&mut app, "n")), vec![Effect::Stop(P1)], "skipped b2; the Queue is empty");
-    assert!(app.queue().is_empty());
+    press(&mut app, "ka"); // the Queue: b2 (playing), a1
     assert_eq!(
-        no_saves(press(&mut app, "ka")),
+        no_saves(press(&mut app, "n")),
         vec![load(P1, "a1", "Lofi beats to study to", Mode::Watch)],
         "a1 added again starts from the beginning"
     );
-    press(&mut app, "j");
-    press(&mut app, "a");
-    assert_eq!(no_saves(press(&mut app, "n")), vec![load(P1, "b2", "Rainy jazz cafe", Mode::Watch)]);
-    assert!(app.queue().iter().all(|e| e.resume.is_none()));
 }
 
 // ---- the saved Queue, and clearing it --------------------------------------
@@ -1337,8 +1367,9 @@ fn every_queue_change_saves_the_queue() {
     app.update(Msg::PlayerStarted { player: P1, result: Ok(()) });
     assert_eq!(saves(&ended(&mut app, P1, "a1", Mode::Watch)), vec![vec!["b2"]], "an ended Video leaves");
     press(&mut app, "ja");
-    assert_eq!(saves(&press(&mut app, "n")), vec![vec!["c3"]], "a skipped Video leaves");
-    assert_eq!(saves(&press(&mut app, "5d")), vec![Vec::<String>::new()], "d");
+    at(&mut app, P1, "b2", Mode::Listen, 30.0);
+    assert_eq!(saves(&press(&mut app, "n")), vec![vec!["b2", "c3"]], "a skipped Video keeps its Resume position");
+    assert_eq!(saves(&press(&mut app, "5kd")), vec![vec!["c3"]], "d");
 }
 
 #[test]

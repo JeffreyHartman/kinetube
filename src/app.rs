@@ -1521,13 +1521,19 @@ impl App {
         }
     }
 
-    /// The Video kinetube sent ended, or `n` skipped it. Its entry leaves
-    /// the Queue. Then the Current entry plays if the Queue continues.
+    /// The Video kinetube sent ended. Its entry leaves the Queue. Then the
+    /// Current entry plays if the Queue continues.
     fn video_ended(&mut self) -> Vec<Effect> {
-        let Playing::Queue { continues } = self.playing else { return vec![] };
         if let Some(row) = self.queue_playing_row() {
             self.remove_row(row);
         }
+        self.queue_goes_on()
+    }
+
+    /// The Video that played had its turn. The Current entry plays if the
+    /// Queue continues; otherwise nothing plays.
+    fn queue_goes_on(&mut self) -> Vec<Effect> {
+        let Playing::Queue { continues } = self.playing else { return vec![] };
         if continues {
             return self.play_queue();
         }
@@ -1536,10 +1542,16 @@ impl App {
         vec![]
     }
 
-    /// `n`: act as if the Video ended. If nothing plays next, the Player stops.
+    /// `n` (ADR 0007). The skipped entry stays in its row with its Resume
+    /// position, and the next row becomes the Current entry and plays if
+    /// the Queue continues. If nothing plays next, the Player stops.
     fn skip(&mut self) -> Vec<Effect> {
         let player = self.last_sent.as_ref().map(|l| l.player);
-        let fx = self.video_ended();
+        if let Some(row) = self.queue_playing_row() {
+            self.keep_resume_position();
+            self.queue_row = row + 1;
+        }
+        let fx = self.queue_goes_on();
         match (fx.is_empty(), player, self.playing) {
             (true, Some(p), Playing::Nothing) => vec![Effect::Stop(p)],
             _ => fx,
