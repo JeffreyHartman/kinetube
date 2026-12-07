@@ -1316,6 +1316,117 @@ fn a_video_that_ended_leaves_no_position_behind() {
     );
 }
 
+// ---- a stop in the last 30 seconds counts as the end (ADR 0007) -------------
+
+/// The Player reports Now Playing: this Video's Stream at `position`, out of
+/// a length of `length` seconds.
+fn at_of(app: &mut App, player: PlayerId, id: &str, mode: Mode, position: f64, length: f64) -> Vec<Effect> {
+    app.update(Msg::PlayerStatus {
+        player,
+        result: Ok(Status { stream: Some(stream(id, mode)), position: Some(position), duration: Some(length), ..Default::default() }),
+    })
+}
+
+#[test]
+fn n_in_the_last_30_seconds_removes_the_entry() {
+    let mut app = all_resolved();
+    press(&mut app, "aja"); // the Queue: a1 (playing), b2
+    app.update(Msg::PlayerStarted { player: P1, result: Ok(()) });
+    at_of(&mut app, P1, "a1", Mode::Watch, 580.0, 600.0);
+    assert_eq!(no_saves(press(&mut app, "n")), vec![load(P1, "b2", "Rainy jazz cafe", Mode::Watch)]);
+    assert_eq!(queue_ids(&app), vec!["b2"], "a1 counts as ended");
+    assert_eq!(app.queue_playing_row(), Some(0));
+}
+
+#[test]
+fn n_five_minutes_before_the_end_keeps_the_entry_with_its_resume_position() {
+    let mut app = all_resolved();
+    press(&mut app, "aja"); // the Queue: a1 (playing), b2
+    app.update(Msg::PlayerStarted { player: P1, result: Ok(()) });
+    at_of(&mut app, P1, "a1", Mode::Watch, 300.0, 600.0);
+    press(&mut app, "n");
+    assert_eq!(queue_ids(&app), vec!["a1", "b2"]);
+    assert_eq!(app.queue()[0].resume, Some(300.0));
+    assert_eq!(app.queue_playing_row(), Some(1));
+}
+
+#[test]
+fn enter_on_another_video_in_the_last_30_seconds_removes_the_interrupted_entry() {
+    let mut app = all_resolved();
+    press(&mut app, "aja"); // the Queue: a1 (playing), b2
+    app.update(Msg::PlayerStarted { player: P1, result: Ok(()) });
+    at_of(&mut app, P1, "a1", Mode::Watch, 580.0, 600.0);
+    press(&mut app, "j");
+    assert_eq!(no_saves(key(&mut app, Key::Enter)), vec![load(P1, "c3", "Synthwave for coding", Mode::Watch)]);
+    assert_eq!(queue_ids(&app), vec!["c3", "b2"], "a1 counts as ended, and c3 takes its row");
+    assert_eq!(app.current_entry(), Some(0));
+    assert_eq!(app.queue_playing_row(), Some(0));
+}
+
+#[test]
+fn enter_on_another_queue_row_in_the_last_30_seconds_removes_the_interrupted_entry() {
+    let mut app = queue_b2_c3_while_a1_plays();
+    at_of(&mut app, P1, "a1", Mode::Watch, 580.0, 600.0);
+    press(&mut app, "5j");
+    assert_eq!(no_saves(key(&mut app, Key::Enter)), vec![load(P1, "b2", "Rainy jazz cafe", Mode::Watch)]);
+    assert_eq!(queue_ids(&app), vec!["b2", "c3"], "a1 counts as ended");
+    assert_eq!(app.queue_playing_row(), Some(0));
+}
+
+#[test]
+fn a_player_that_closes_in_the_last_30_seconds_removes_the_entry() {
+    let mut app = queue_b2_c3_while_a1_plays();
+    at_of(&mut app, P1, "a1", Mode::Watch, 580.0, 600.0);
+    app.update(Msg::PlayerStatus { player: P1, result: Err("player closed".into()) });
+    assert_eq!(queue_ids(&app), vec!["b2", "c3"], "a1 counts as ended");
+    press(&mut app, "5");
+    assert_eq!(app.current_entry(), Some(0), "b2 plays next");
+}
+
+#[test]
+fn quitting_in_the_last_30_seconds_saves_a_queue_without_the_entry() {
+    let mut app = queue_b2_c3_while_a1_plays();
+    at_of(&mut app, P1, "a1", Mode::Watch, 580.0, 600.0);
+    let fx = press(&mut app, "q");
+    assert!(app.should_quit());
+    assert_eq!(saves(&fx), vec![vec!["b2", "c3"]]);
+}
+
+#[test]
+fn a_video_of_unknown_length_keeps_its_resume_position() {
+    let (mut app, _) = App::new();
+    let videos = three().into_iter().map(|v| Video { duration: None, ..v }).collect();
+    app.update(Msg::FeedLoaded { feed: Feed::Home, result: Ok(videos) });
+    for id in ["a1", "b2"] {
+        resolve_ok(&mut app, id);
+    }
+    press(&mut app, "aja"); // the Queue: a1 (playing), b2
+    app.update(Msg::PlayerStarted { player: P1, result: Ok(()) });
+    at(&mut app, P1, "a1", Mode::Watch, 5000.0);
+    press(&mut app, "n");
+    assert_eq!(queue_ids(&app), vec!["a1", "b2"]);
+    assert_eq!(app.queue()[0].resume, Some(5000.0));
+}
+
+#[test]
+fn the_players_length_counts_before_the_feeds() {
+    // The feed says 300 s; the Player knows the Video is 600 s long.
+    let mut app = queue_b2_c3_while_a1_plays();
+    at_of(&mut app, P1, "a1", Mode::Watch, 290.0, 600.0);
+    press(&mut app, "n");
+    assert_eq!(queue_ids(&app), vec!["a1", "b2", "c3"]);
+    assert_eq!(app.queue()[0].resume, Some(290.0));
+}
+
+#[test]
+fn without_a_length_from_the_player_the_feeds_length_counts() {
+    // The feed says 300 s.
+    let mut app = queue_b2_c3_while_a1_plays();
+    at(&mut app, P1, "a1", Mode::Watch, 290.0);
+    press(&mut app, "n");
+    assert_eq!(queue_ids(&app), vec!["b2", "c3"]);
+}
+
 // ---- the saved Queue, and clearing it --------------------------------------
 
 #[test]
