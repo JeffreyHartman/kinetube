@@ -35,6 +35,15 @@ pub struct QueueEntry {
     pub resume: Option<f64>,
 }
 
+/// The Queue with its Current entry, as kinetube keeps it between runs.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SavedQueue {
+    pub entries: Vec<QueueEntry>,
+    /// The Current entry, as a row counted from 0. One past the last row
+    /// when the Queue ran out and stopped.
+    pub current: usize,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Feed {
     Home,

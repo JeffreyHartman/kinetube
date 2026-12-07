@@ -4,7 +4,7 @@
 //! more `Msg`s. Terms follow GLOSSARY.md.
 
 use crate::look::Look;
-use crate::domain::{Details, Feed, FoundTv, Mode, Play, Quality, QueueEntry, Resolved, Tv, Video};
+use crate::domain::{Details, Feed, FoundTv, Mode, Play, Quality, QueueEntry, Resolved, SavedQueue, Tv, Video};
 use crate::player::Status;
 use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
 use nucleo_matcher::{Config, Matcher, Utf32Str};
@@ -119,8 +119,9 @@ pub enum Effect {
     CopyText(String),
     /// Remember the Look for the next run.
     SaveLook(Look),
-    /// Remember the Queue for the next run. Sent after every Queue change.
-    SaveQueue(Vec<QueueEntry>, usize),
+    /// Remember the Queue for the next run. Sent after every change to the
+    /// Queue or to its Current entry.
+    SaveQueue(SavedQueue),
     /// Remember the Quality for the next run.
     SaveQuality(Quality),
     /// Remember the chosen TV for the next run.
@@ -414,9 +415,7 @@ struct TvWait {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Saved {
     pub look: Look,
-    pub queue: Vec<QueueEntry>,
-    /// The Current entry, as a row counted from 0.
-    pub current: usize,
+    pub queue: SavedQueue,
     pub quality: Quality,
     /// The TV chosen last time.
     pub tv: Option<Tv>,
@@ -461,8 +460,10 @@ pub struct App {
     queue: Vec<QueueEntry>,
     /// The Queue changed during this `update`; it ends with a save.
     queue_unsaved: bool,
-    /// The Queue row that plays, or plays next when the Queue continues.
-    queue_row: usize,
+    /// The Current entry, as a row: the Queue row that plays, or that plays
+    /// next when the Queue starts. One past the last row once the Queue ran
+    /// out.
+    current: usize,
     playing: Playing,
     /// The Queue waits for this Video's Stream before it plays.
     queue_waits_for: Option<String>,
@@ -500,8 +501,8 @@ impl App {
     /// Start with the Look and Queue saved by an earlier run. The Queue
     /// waits on the Queue tab; it does not start playing.
     pub fn with_saved(saved: Saved) -> (App, Vec<Effect>) {
-        let Saved { look, queue, current, quality, tv } = saved;
-        let queue_len = queue.len();
+        let Saved { look, queue, quality, tv } = saved;
+        let queue_len = queue.entries.len();
         let lists = Tab::ALL
             .iter()
             .map(|t| {
@@ -537,9 +538,9 @@ impl App {
             fetched_details: HashMap::new(),
             details_in_flight: HashSet::new(),
             pending_now: vec![],
-            queue,
             queue_unsaved: false,
-            queue_row: current.min(queue_len),
+            current: queue.current.min(queue_len),
+            queue: queue.entries,
             playing: Playing::Nothing,
             queue_waits_for: None,
             quality_restart: None,
@@ -672,7 +673,7 @@ impl App {
     /// The Current entry: the Queue row that plays, or that plays next when
     /// the Queue starts. `None` once the Queue ran past its last row.
     pub fn current_entry(&self) -> Option<usize> {
-        (self.queue_row < self.queue.len()).then_some(self.queue_row)
+        (self.current < self.queue.len()).then_some(self.current)
     }
 
     /// Seconds of the Video at Queue `row` already watched: Now Playing for
@@ -688,7 +689,7 @@ impl App {
     /// The Queue row whose turn has come but whose Stream is still being
     /// looked up.
     pub fn queue_finding_stream(&self) -> Option<usize> {
-        self.queue_waits_for.as_ref().map(|_| self.queue_row)
+        self.queue_waits_for.as_ref().map(|_| self.current)
     }
 
     /// Number of plays waiting on a Stream lookup.
@@ -750,11 +751,11 @@ impl App {
     // ---- write side -----------------------------------------------------
 
     pub fn update(&mut self, msg: Msg) -> Vec<Effect> {
-        let row_before = self.queue_row;
+        let current_before = self.current;
         let mut fx = self.handle(msg);
         // Every change to the Queue or to its Current entry ends with a save.
-        if std::mem::take(&mut self.queue_unsaved) || self.queue_row != row_before {
-            fx.push(Effect::SaveQueue(self.queue.clone(), self.queue_row));
+        if std::mem::take(&mut self.queue_unsaved) || self.current != current_before {
+            fx.push(Effect::SaveQueue(SavedQueue { entries: self.queue.clone(), current: self.current }));
         }
         fx
     }
@@ -1211,7 +1212,7 @@ impl App {
         if self.prefetching.is_some() || !self.in_flight.is_empty() || self.queue.is_empty() {
             return None;
         }
-        let from = self.queue_row.min(self.queue.len() - 1);
+        let from = self.current.min(self.queue.len() - 1);
         let rows = (from..self.queue.len()).chain(0..from);
         let id = rows
             .map(|i| &self.queue[i].video.id)
@@ -1361,11 +1362,11 @@ impl App {
         }
         self.apply_stop(stop, replays);
         match self.queue_row_of(&p.video.id) {
-            Some(i) => self.queue_row = i,
+            Some(i) => self.current = i,
             None => {
-                let row = self.queue_row.min(self.queue.len());
+                let row = self.current.min(self.queue.len());
                 self.queue_mut().insert(row, QueueEntry { video: p.video.clone(), mode: p.mode, resume: None });
-                self.queue_row = row;
+                self.current = row;
             }
         }
         self.playing = Playing::Queue { continues };
@@ -1505,7 +1506,7 @@ impl App {
         }
         // A Queue that ran out stopped past its last row: it starts, or
         // goes on, at the Video just added.
-        self.queue_row = self.queue_row.min(self.queue.len() - 1);
+        self.current = self.current.min(self.queue.len() - 1);
         match self.playing {
             Playing::Nothing => self.play_queue(true),
             _ => {
@@ -1528,7 +1529,7 @@ impl App {
         // below it up one.
         self.apply_stop(stop, self.queue_playing_row() == Some(row));
         if let Some(row) = self.queue_row_of(&id) {
-            self.queue_row = row;
+            self.current = row;
         }
         self.play_queue(continues)
     }
@@ -1538,7 +1539,7 @@ impl App {
     /// the Queue stops; it does not wrap to the top. After this Video, the
     /// Queue goes on if `continues`.
     fn play_queue(&mut self, continues: bool) -> Vec<Effect> {
-        let Some(QueueEntry { video, mode, resume }) = self.queue.get(self.queue_row).cloned() else {
+        let Some(QueueEntry { video, mode, resume }) = self.queue.get(self.current).cloned() else {
             self.playing = Playing::Nothing;
             self.queue_waits_for = None;
             return vec![];
@@ -1611,7 +1612,7 @@ impl App {
     /// and the Current entry plays once its Stream arrives.
     fn video_ended(&mut self) -> Vec<Effect> {
         if self.queue_waits_for.is_some() {
-            if let Some(row) = self.sent_row().filter(|&row| row != self.queue_row) {
+            if let Some(row) = self.sent_row().filter(|&row| row != self.current) {
                 self.remove_row(row);
             }
             return vec![];
@@ -1642,9 +1643,9 @@ impl App {
         if let Some(row) = self.queue_playing_row() {
             // After `d` and then `a` of the Video that plays, its row is not
             // the Current entry, which then already is the next row.
-            let at_current = row == self.queue_row;
+            let at_current = row == self.current;
             if !self.interrupt() && at_current {
-                self.queue_row += 1;
+                self.current += 1;
             }
         }
         let fx = self.queue_goes_on();
@@ -1661,7 +1662,7 @@ impl App {
         if i >= self.queue.len() {
             return vec![];
         }
-        let current_waited = i == self.queue_row && self.queue_waits_for.is_some();
+        let current_waited = i == self.current && self.queue_waits_for.is_some();
         self.remove_row(i);
         if current_waited {
             self.queue_waits_for = None;
@@ -1680,10 +1681,10 @@ impl App {
         }
         let to = to as usize;
         self.queue_mut().swap(from, to);
-        if self.queue_row == from {
-            self.queue_row = to;
-        } else if self.queue_row == to {
-            self.queue_row = from;
+        if self.current == from {
+            self.current = to;
+        } else if self.current == to {
+            self.current = from;
         }
         self.queue_cursor = to;
         vec![]
@@ -1693,8 +1694,8 @@ impl App {
     /// moves to the next row when `i` is the Current entry.
     fn remove_row(&mut self, i: usize) {
         self.queue_mut().remove(i);
-        if i < self.queue_row {
-            self.queue_row -= 1;
+        if i < self.current {
+            self.current -= 1;
         }
         self.clamp_queue_cursor();
     }
@@ -1703,7 +1704,7 @@ impl App {
     /// Player stops.
     fn clear_queue(&mut self) {
         self.queue_mut().clear();
-        self.queue_row = 0;
+        self.current = 0;
         self.queue_cursor = 0;
         self.playing = match self.playing {
             Playing::Queue { .. } if self.queue_waits_for.take().is_none() => Playing::Queue { continues: false },
