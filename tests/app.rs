@@ -2073,3 +2073,43 @@ fn a_queue_entry_whose_stream_got_old_is_prefetched_again() {
     press(&mut app, "5"); // no Video under the cursor to Prefetch
     assert_eq!(resolves(tick(&mut app, FOUR_HOURS)), vec![Effect::Prefetch("b2".into())]);
 }
+
+/// Home loaded, a1 b2 c3 in the Queue, c3 plays is the Current entry.
+fn queue_abc_current_c3() -> App {
+    let mut app = home_loaded();
+    press(&mut app, "a");
+    press(&mut app, "ja");
+    press(&mut app, "ja");
+    for id in ["a1", "b2", "c3"] {
+        resolve_ok(&mut app, id);
+    }
+    press(&mut app, "5jj");
+    key(&mut app, Key::Enter);
+    app.update(Msg::PlayerStarted { player: P1, result: Ok(()) });
+    app
+}
+
+#[test]
+fn switching_to_the_queue_tab_puts_the_cursor_on_the_current_entry() {
+    let mut app = queue_abc_current_c3();
+    press(&mut app, "1");
+    assert_eq!(app.current_entry(), Some(2), "setup");
+    press(&mut app, "5");
+    assert_eq!(app.cursor(), 2, "c3, not row 1");
+}
+
+#[test]
+fn enter_on_row_3_plays_row_3_and_keeps_the_rows_above() {
+    let mut app = home_loaded();
+    press(&mut app, "a");
+    press(&mut app, "ja");
+    press(&mut app, "ja");
+    for id in ["a1", "b2", "c3"] {
+        resolve_ok(&mut app, id);
+    }
+    press(&mut app, "5jj");
+    let fx = no_saves(key(&mut app, Key::Enter));
+    assert!(fx.iter().any(|e| matches!(e, Effect::StartPlayer { play, .. } | Effect::Load { play, .. } if play.stream == stream("c3", Mode::Watch))), "{fx:?}");
+    assert_eq!(queue_ids(&app), ["a1", "b2", "c3"]);
+    assert_eq!(app.current_entry(), Some(2));
+}
