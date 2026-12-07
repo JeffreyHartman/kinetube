@@ -66,17 +66,25 @@ fn main() {
     show("filtering", &app);
     app.update(Msg::Key(Key::Esc));
 
-    // More Queue entries, one in Listen, while a Video played right away.
+    // More Queue entries, one in Listen, after the Video Enter played.
     app.update(Msg::Key(Key::Char('j')));
     app.update(Msg::Key(Key::Char('a')));
     app.update(Msg::Key(Key::Char('j')));
     app.update(Msg::Key(Key::Char('A')));
     app.update(Msg::Key(Key::Char('5')));
-    show("queue tab, a Video played right away", &app);
+    show("queue tab, the Video Enter played on row 1", &app);
     // Start the Queue at row 1: its Stream is looked up first.
     app.update(Msg::Key(Key::Char('j')));
     app.update(Msg::Key(Key::Enter));
     show("queue tab, row 2 finding its stream", &app);
+    // Row 2's Stream arrives, and it plays in the middle of the Queue.
+    let id = app.queue()[1].video.id.clone();
+    app.update(Msg::Resolved { id, result: Ok(full_resolved.clone()) });
+    show("queue tab, row 2 playing in the middle", &app);
+    // Its Player closes, and row 2 stays the Current entry.
+    let player = app.active_player().unwrap();
+    app.update(Msg::PlayerStatus { player, result: Err("closed".into()) });
+    show("queue tab, row 2 the Current entry with nothing playing", &app);
     app.update(Msg::Key(Key::Char('C')));
     show("queue tab, asking before it clears", &app);
     app.update(Msg::Key(Key::Esc));

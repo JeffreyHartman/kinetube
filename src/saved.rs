@@ -13,12 +13,17 @@
 //! line always has exactly the eight fields up to `title`. Fields after
 //! `title` are optional and ignored when unknown, so a newer kinetube can add
 //! one without breaking an older file. `resume` is the seconds where a
-//! half-watched Video starts next time; empty or missing means the beginning.
+//! half-watched Video starts next time; empty or missing means the
+//! beginning. A first line `current = N` gives the row of the Current entry,
+//! counted from 1; a file without it reads with row 1.
 
-use crate::domain::{Mode, Quality, QueueEntry, Tv, Video};
+use std::collections::HashSet;
+
+use crate::domain::{Mode, Quality, QueueEntry, SavedQueue, Tv, Video};
 
 /// The value of the first `key = value` line for `key` in a saved state
-/// file, trimmed. The Look, the Quality and the TV are saved this way.
+/// file, trimmed. The Look, the Quality, the TV and the Queue's Current
+/// entry are saved this way.
 pub fn value<'a>(text: &'a str, key: &str) -> Option<&'a str> {
     text.lines()
         .filter_map(|l| l.split_once('='))
@@ -54,10 +59,12 @@ pub fn parse_tv(text: &str) -> Option<Tv> {
     Some(Tv { address: field("address")?, serial: field("serial")? })
 }
 
-/// The Queue as saved text.
-pub fn queue_text(queue: &[QueueEntry]) -> String {
-    let mut out = String::new();
-    for QueueEntry { video: v, mode, resume } in queue {
+/// The Queue as saved text, led by a `current = N` line: the row number
+/// (from 1) of the Current entry. An older kinetube skips the line, because
+/// it has no tabs.
+pub fn queue_text(queue: &SavedQueue) -> String {
+    let mut out = format!("current = {}\n", queue.current + 1);
+    for QueueEntry { video: v, mode, resume } in &queue.entries {
         let fields = [
             mode_name(*mode).to_string(),
             clean(&v.id),
@@ -75,10 +82,26 @@ pub fn queue_text(queue: &[QueueEntry]) -> String {
     out
 }
 
-/// Read a saved Queue. A line that does not read as an entry is dropped, so
-/// a missing or damaged file gives an empty Queue and never fails.
-pub fn parse_queue(text: &str) -> Vec<QueueEntry> {
-    text.lines().filter_map(parse_entry).collect()
+/// Read a saved Queue. It never fails. A line that does not read as an
+/// entry is dropped, so a missing or damaged file gives an empty Queue. A
+/// Video on a second row (an older kinetube allowed that) keeps its first
+/// row only, and a Current entry on the dropped row moves to that first
+/// row. A missing or damaged Current entry, or one past one after the last
+/// row, gives row 1.
+pub fn parse_queue(text: &str) -> SavedQueue {
+    let rows: Vec<QueueEntry> = text.lines().filter_map(parse_entry).collect();
+    let current = value(text, "current")
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|n| (1..=rows.len() + 1).contains(n))
+        .map_or(0, |n| n - 1);
+    let current_id = rows.get(current).map(|e| e.video.id.clone());
+    let mut seen = HashSet::new();
+    let entries: Vec<QueueEntry> = rows.into_iter().filter(|e| seen.insert(e.video.id.clone())).collect();
+    let current = match current_id {
+        Some(id) => entries.iter().position(|e| e.video.id == id).unwrap_or(0),
+        None => entries.len(),
+    };
+    SavedQueue { entries, current }
 }
 
 fn parse_entry(line: &str) -> Option<QueueEntry> {

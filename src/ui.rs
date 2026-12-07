@@ -573,6 +573,10 @@ fn draw_queue(f: &mut Frame, area: Rect, app: &App, th: &Palette) {
     }
     let playing = app.queue_playing_row();
     let finding = app.queue_finding_stream();
+    // Rows above the Current entry were skipped or left unfinished. Past the
+    // last row, every row is behind the Queue.
+    let current = app.current_entry();
+    let behind = current.unwrap_or(queue.len());
     let times: Vec<String> = (0..queue.len()).map(|i| queue_time(&queue[i].video, app.queue_played(i))).collect();
     let time_width = times.iter().map(|t| t.chars().count()).max().unwrap_or(0) as u16;
     let rows: Vec<Row> = queue
@@ -584,15 +588,19 @@ fn draw_queue(f: &mut Frame, area: Rect, app: &App, th: &Palette) {
             let listen = if e.mode == Mode::Listen { "Listen · " } else { "" };
             let title = &e.video.title;
             let time = Cell::from(Line::from(time).right_aligned());
-            if Some(i) == finding {
-                Row::new(vec![Cell::from(format!("…  {}. finding stream · {listen}{title}", i + 1)), time])
-                    .style(Style::new().fg(th.warn))
+            // A row still to come draws only its time dimmed.
+            let (mark, note, style, time) = if Some(i) == finding {
+                ("…", "finding stream · ", Style::new().fg(th.warn), time)
             } else if Some(i) == playing {
-                Row::new(vec![Cell::from(format!("♪  {}. {listen}{title}", i + 1)), time])
-                    .style(Style::new().fg(th.accent))
+                ("♪", "", Style::new().fg(th.accent), time)
+            } else if Some(i) == current {
+                ("●", "", Style::new().fg(th.accent), time)
+            } else if i < behind {
+                ("·", "", th.dim(), time)
             } else {
-                Row::new(vec![Cell::from(format!("   {}. {listen}{title}", i + 1)), time.style(th.dim())])
-            }
+                (" ", "", Style::new(), time.style(th.dim()))
+            };
+            Row::new(vec![Cell::from(format!("{mark}  {}. {note}{listen}{title}", i + 1)), time]).style(style)
         })
         .collect();
     let asking = app.input_mode() == InputMode::ClearQueue;
@@ -618,8 +626,9 @@ fn draw_queue_keys(f: &mut Frame, area: Rect, th: &Palette) {
     let text = vec![
         Line::from(Span::styled(th.title("Queue keys"), Style::new().fg(th.accent).bold())),
         Line::from(""),
-        Line::from("Enter  start the Queue here"),
+        Line::from("Enter  play this row"),
         Line::from("d      remove this Video"),
+        Line::from("J K    move this Video down / up"),
         Line::from("C      clear the Queue"),
         Line::from("Space  pause / resume"),
         Line::from("n      next in the Queue"),
@@ -696,7 +705,8 @@ fn draw_help(f: &mut Frame, th: &Palette) {
         ("Filter this list", "/ then type · Enter keep · Esc clear"),
         ("Search YouTube", "s (on a Channel tab: search that Channel)"),
         ("Play", "Enter · l listen (audio only)"),
-        ("Queue", "a add · A add in Listen · 5 Queue tab (Enter start here · d remove · C clear)"),
+        ("Queue", "a add · A add in Listen · 5 Queue tab (Enter play here · d remove · C clear)"),
+        ("Queue rows", "J K move the row down / up (Queue tab)"),
         ("New player", "P play in another window · p switch Active Player"),
         ("TV", "t play on the TV (Watch only) · t again: the TV list"),
         ("Player", "Space pause · n next · ← → seek 10s"),

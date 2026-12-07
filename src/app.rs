@@ -4,7 +4,7 @@
 //! more `Msg`s. Terms follow GLOSSARY.md.
 
 use crate::look::Look;
-use crate::domain::{Details, Feed, FoundTv, Mode, Play, Quality, QueueEntry, Resolved, Tv, Video};
+use crate::domain::{Details, Feed, FoundTv, Mode, Play, Quality, QueueEntry, Resolved, SavedQueue, Tv, Video};
 use crate::player::Status;
 use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
 use nucleo_matcher::{Config, Matcher, Utf32Str};
@@ -23,6 +23,8 @@ const DETAILS_REST_TICKS: u64 = 2;
 const POLL_EVERY_TICKS: u64 = 5;
 /// Streams expire after ~6h; look them up again after 4h.
 const STREAM_FRESH_TICKS: u64 = 4 * 60 * 60 * 1000 / TICK_MS;
+/// A Video stopped this close to its end counts as ended (ADR 0007).
+const END_WINDOW_SECS: f64 = 30.0;
 
 /// Keys the app reacts to, independent of the terminal library.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -117,8 +119,9 @@ pub enum Effect {
     CopyText(String),
     /// Remember the Look for the next run.
     SaveLook(Look),
-    /// Remember the Queue for the next run. Sent after every Queue change.
-    SaveQueue(Vec<QueueEntry>),
+    /// Remember the Queue for the next run. Sent after every change to the
+    /// Queue or to its Current entry.
+    SaveQueue(SavedQueue),
     /// Remember the Quality for the next run.
     SaveQuality(Quality),
     /// Remember the chosen TV for the next run.
@@ -284,7 +287,7 @@ enum Target {
     TvPlayer,
 }
 
-/// A play right away whose Stream is still being looked up.
+/// A play (Enter, `l`, `P`, `t`) whose Stream is still being looked up.
 #[derive(Debug, Clone)]
 struct Pending {
     video: Video,
@@ -292,18 +295,36 @@ struct Pending {
     target: Target,
 }
 
-/// What kinetube is playing, which decides what happens when that Video
-/// ends or `n` is pressed.
+/// Where the Queue Video that plays stops if it stops now.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum StopAt {
+    /// Within its last 30 seconds: this counts as its end.
+    End,
+    /// Before that, at this position in seconds.
+    At(f64),
+}
+
+impl StopAt {
+    /// The Resume position of an entry that stays after this stop.
+    fn resume(self) -> Option<f64> {
+        match self {
+            StopAt::End => None,
+            StopAt::At(pos) => Some(pos),
+        }
+    }
+}
+
+/// Whether the Queue plays, which decides what happens when the Video
+/// kinetube sent ends or `n` is pressed. The Video that plays is the Queue
+/// entry with its ID (`App::queue_playing_row`), or no entry once `d` or `C`
+/// removed it.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Playing {
     Nothing,
-    /// The Queue is playing its entry at `queue_row`, or waiting for that
-    /// entry's Stream.
-    Queue,
-    /// A Video played right away. When it ends, the Queue continues at
-    /// `queue_row` if `then_queue` (the Queue was playing, or a Video was
-    /// added to it since); otherwise the Player stops.
-    RightAway { then_queue: bool },
+    /// The Queue plays a Video, or waits for the Current entry's Stream.
+    /// After that Video, the Current entry plays if `continues`; otherwise
+    /// the Player stops.
+    Queue { continues: bool },
 }
 
 struct PlayerSlot {
@@ -347,11 +368,12 @@ impl PlayerSlot {
     }
 }
 
-/// The Player and Stream of the Video whose end moves the Queue on.
+/// The Player, Stream and Video ID of the Video whose end moves the Queue on.
 #[derive(Debug, Clone, PartialEq)]
 struct SentStream {
     player: PlayerId,
     stream: String,
+    video_id: String,
 }
 
 /// A restart in a new Quality, waiting for a fresh Stream of the Video
@@ -370,7 +392,7 @@ struct TvMove {
     video_id: String,
 }
 
-/// A TV play that waits for the TV:for a scan of the network, or for a
+/// A TV play that waits for the TV: for a scan of the network, or for a
 /// TV Player to start.
 #[derive(Debug, Clone)]
 struct TvWait {
@@ -383,13 +405,17 @@ struct TvWait {
     /// The serial number of the TV a scan should pick first: the saved TV
     /// that did not answer at its old address.
     prefer: Option<String>,
+    /// Whether the Queue went on after this Video when the play was first
+    /// tried. The failed TV Player stopped the Queue, and a try after a scan
+    /// keeps the Queue as it was.
+    continues: Option<bool>,
 }
 
 /// State an earlier run saved, given to the App at startup.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Saved {
     pub look: Look,
-    pub queue: Vec<QueueEntry>,
+    pub queue: SavedQueue,
     pub quality: Quality,
     /// The TV chosen last time.
     pub tv: Option<Tv>,
@@ -427,15 +453,17 @@ pub struct App {
     fetched_details: HashMap<String, Result<Details, String>>,
     details_in_flight: HashSet<String>,
 
-    /// Plays right away waiting on a Stream.
+    /// Plays waiting on a Stream.
     pending_now: Vec<Pending>,
 
     /// kinetube's one Queue (ADR 0005). Players hold no list of their own.
     queue: Vec<QueueEntry>,
     /// The Queue changed during this `update`; it ends with a save.
     queue_unsaved: bool,
-    /// The Queue row that plays, or plays next when the Queue continues.
-    queue_row: usize,
+    /// The Current entry, as a row: the Queue row that plays, or that plays
+    /// next when the Queue starts. One past the last row once the Queue ran
+    /// out.
+    current: usize,
     playing: Playing,
     /// The Queue waits for this Video's Stream before it plays.
     queue_waits_for: Option<String>,
@@ -474,6 +502,7 @@ impl App {
     /// waits on the Queue tab; it does not start playing.
     pub fn with_saved(saved: Saved) -> (App, Vec<Effect>) {
         let Saved { look, queue, quality, tv } = saved;
+        let queue_len = queue.entries.len();
         let lists = Tab::ALL
             .iter()
             .map(|t| {
@@ -509,9 +538,9 @@ impl App {
             fetched_details: HashMap::new(),
             details_in_flight: HashSet::new(),
             pending_now: vec![],
-            queue,
             queue_unsaved: false,
-            queue_row: 0,
+            current: queue.current.min(queue_len),
+            queue: queue.entries,
             playing: Playing::Nothing,
             queue_waits_for: None,
             quality_restart: None,
@@ -621,9 +650,30 @@ impl App {
         &self.queue
     }
 
-    /// The Queue row whose Video is playing.
+    /// The Queue row whose Video is playing: the row with the ID of the
+    /// Video kinetube last sent, while the Queue plays.
     pub fn queue_playing_row(&self) -> Option<usize> {
-        (self.playing == Playing::Queue && self.queue_waits_for.is_none()).then_some(self.queue_row)
+        self.sent_row().filter(|_| self.queue_waits_for.is_none())
+    }
+
+    /// The Queue row of the Video kinetube last sent, while the Queue plays
+    /// or waits for the Current entry's Stream.
+    fn sent_row(&self) -> Option<usize> {
+        if self.playing == Playing::Nothing {
+            return None;
+        }
+        self.queue_row_of(&self.last_sent.as_ref()?.video_id)
+    }
+
+    /// The Queue row of the Video with this ID.
+    fn queue_row_of(&self, id: &str) -> Option<usize> {
+        self.queue.iter().position(|e| e.video.id == id)
+    }
+
+    /// The Current entry: the Queue row that plays, or that plays next when
+    /// the Queue starts. `None` once the Queue ran past its last row.
+    pub fn current_entry(&self) -> Option<usize> {
+        (self.current < self.queue.len()).then_some(self.current)
     }
 
     /// Seconds of the Video at Queue `row` already watched: Now Playing for
@@ -639,7 +689,7 @@ impl App {
     /// The Queue row whose turn has come but whose Stream is still being
     /// looked up.
     pub fn queue_finding_stream(&self) -> Option<usize> {
-        self.queue_waits_for.as_ref().map(|_| self.queue_row)
+        self.queue_waits_for.as_ref().map(|_| self.current)
     }
 
     /// Number of plays waiting on a Stream lookup.
@@ -701,9 +751,11 @@ impl App {
     // ---- write side -----------------------------------------------------
 
     pub fn update(&mut self, msg: Msg) -> Vec<Effect> {
+        let current_before = self.current;
         let mut fx = self.handle(msg);
-        if std::mem::take(&mut self.queue_unsaved) {
-            fx.push(Effect::SaveQueue(self.queue.clone()));
+        // Every change to the Queue or to its Current entry ends with a save.
+        if std::mem::take(&mut self.queue_unsaved) || self.current != current_before {
+            fx.push(Effect::SaveQueue(SavedQueue { entries: self.queue.clone(), current: self.current }));
         }
         fx
     }
@@ -762,7 +814,7 @@ impl App {
     /// Quit. The Queue Video that plays keeps its position, so the next run
     /// resumes it there; `update` then saves the Queue. Players play on.
     fn quit(&mut self) -> Vec<Effect> {
-        self.keep_resume_position();
+        self.interrupt();
         self.quit = true;
         vec![]
     }
@@ -857,16 +909,10 @@ impl App {
             }
 
             // Queue tab rows.
-            Key::Enter if queue_tab => {
-                if self.queue_cursor < self.queue.len() {
-                    self.keep_resume_position();
-                    self.queue_row = self.queue_cursor;
-                    self.play_queue()
-                } else {
-                    vec![]
-                }
-            }
+            Key::Enter if queue_tab => self.play_queue_row(self.queue_cursor),
             Key::Char('d') if queue_tab => self.remove_queue_row(self.queue_cursor),
+            Key::Char('J') if queue_tab => self.move_queue_row(1),
+            Key::Char('K') if queue_tab => self.move_queue_row(-1),
             Key::Char('C') if queue_tab && !self.queue.is_empty() => {
                 self.mode = InputMode::ClearQueue;
                 vec![]
@@ -912,6 +958,10 @@ impl App {
     // ---- tabs and Feeds ---------------------------------------------------
 
     fn switch_tab(&mut self, tab: Tab) -> Vec<Effect> {
+        if tab == Tab::Queue && self.tab != Tab::Queue {
+            // The Queue tab opens on the Current entry.
+            self.queue_cursor = self.current_entry().unwrap_or(self.queue.len().saturating_sub(1));
+        }
         self.tab = tab;
         let mut fx = self.ensure_loaded();
         fx.extend(self.selection_changed());
@@ -1155,14 +1205,14 @@ impl App {
         fx
     }
 
-    /// Prefetch the next Queue entry without a fresh Stream, from the row
-    /// that plays downwards and then the rows above it. Only when no lookup
+    /// Prefetch the next Queue entry without a fresh Stream, from the Current
+    /// entry downwards and then the rows above it. Only when no lookup
     /// runs: one lookup is ~7 s of CPU, 30 s or more while a Video plays.
     fn prefetch_queue(&mut self) -> Option<Effect> {
         if self.prefetching.is_some() || !self.in_flight.is_empty() || self.queue.is_empty() {
             return None;
         }
-        let from = self.queue_row.min(self.queue.len() - 1);
+        let from = self.current.min(self.queue.len() - 1);
         let rows = (from..self.queue.len()).chain(0..from);
         let id = rows
             .map(|i| &self.queue[i].video.id)
@@ -1180,7 +1230,7 @@ impl App {
     fn cancel_abandoned_prefetch(&mut self) -> Option<Effect> {
         let id = self.prefetching.as_ref()?;
         let elsewhere = self.selected().is_some_and(|v| &v.id != id);
-        let queued = self.queue.iter().any(|e| &e.video.id == id);
+        let queued = self.queue_row_of(id).is_some();
         if !elsewhere || queued || self.play_waits_for(id) {
             return None;
         }
@@ -1210,7 +1260,7 @@ impl App {
         let Some(video) = self.selected().cloned() else { return vec![] };
         let p = Pending { video, mode, target };
         if self.fresh(&p.video.id).is_some() {
-            return self.play_now(&p, false);
+            return self.play_now(&p, false, None);
         }
         let id = p.video.id.clone();
         if target == Target::Active {
@@ -1264,10 +1314,10 @@ impl App {
         let now: Vec<Pending> = self.pending_now.iter().filter(|p| p.video.id == id).cloned().collect();
         self.pending_now.retain(|p| p.video.id != id);
         for p in now {
-            fx.extend(self.play_now(&p, false));
+            fx.extend(self.play_now(&p, false, None));
         }
         if queue_waited && self.queue_waits_for.is_some() {
-            fx.extend(self.play_queue());
+            fx.extend(self.play_queue(self.queue_continues()));
         }
         if let Some(r) = restart.filter(|_| self.fresh(&id).is_some()) {
             fx.extend(self.restart_in_quality_on(r.player));
@@ -1281,40 +1331,52 @@ impl App {
         fx
     }
 
-    /// Play a Video right away. The Queue is left alone, and continues after
-    /// this Video if it was playing. A Video that is in the Queue plays as
-    /// its Queue entry instead: from its Resume position, and the Queue
-    /// continues after it. `scanned` tells whether the network was already
-    /// scanned for the TV this play waits for.
+    /// Play a Video now, as a Queue entry (ADR 0007). A Video not in the
+    /// Queue goes in at the Current entry, and the entry that was there
+    /// moves down one row. A Video in the Queue plays as its entry where it
+    /// stands, from its Resume position. If the Queue was stopped, it stops
+    /// again after this Video. `scanned` tells whether the network was
+    /// already scanned for the TV this play waits for, and `continues`, set
+    /// for a TV play tried again, whether the Queue went on when it was
+    /// first tried.
     ///
-    /// A Queue Video interrupted on another Player (`P`, `t`) stops there,
-    /// so the Queue plays in one place only; it resumes where it stopped.
-    fn play_now(&mut self, p: &Pending, scanned: bool) -> Vec<Effect> {
+    /// The interrupted Video keeps its Resume position. If it played on
+    /// another Player (`P`, `t`), it stops there, so the Queue plays in one
+    /// place only.
+    fn play_now(&mut self, p: &Pending, scanned: bool, continues: Option<bool>) -> Vec<Effect> {
         if p.target == Target::TvPlayer && self.tv_player().is_none() && self.saved_tv.is_none() {
-            return self.find_tv(p.video.clone(), None);
+            return self.find_tv(p.video.clone(), None, None);
         }
-        let then_queue = self.queue_playing();
+        let continues = continues.unwrap_or_else(|| self.queue_continues());
         let queue_player = self.queue_playing_row().and(self.last_sent.as_ref()).map(|l| l.player);
-        self.keep_resume_position();
-        let entry = self.queue.iter().position(|e| e.video.id == p.video.id);
-        let start = entry.and_then(|i| self.queue[i].resume);
+        // The Video that plays is interrupted only once the new one is sent.
+        let stop = self.playing_stop();
+        let replays = stop.is_some_and(|(row, _)| self.queue[row].video.id == p.video.id);
+        let start = match stop {
+            Some((_, at)) if replays => at.resume(),
+            _ => self.queue_row_of(&p.video.id).and_then(|i| self.queue[i].resume),
+        };
         let mut fx = self.send(&p.video, p.mode, p.target, start);
         if fx.is_empty() {
             return fx;
         }
-        self.playing = match entry {
-            Some(i) => {
-                self.queue_row = i;
-                Playing::Queue
+        self.apply_stop(stop, replays);
+        match self.queue_row_of(&p.video.id) {
+            Some(i) => self.current = i,
+            None => {
+                let row = self.current.min(self.queue.len());
+                self.queue_mut().insert(row, QueueEntry { video: p.video.clone(), mode: p.mode, resume: None });
+                self.current = row;
             }
-            None => Playing::RightAway { then_queue },
-        };
+        }
+        self.playing = Playing::Queue { continues };
         self.queue_waits_for = None;
         if let Some(started) = fx.iter().find_map(|e| match e {
             Effect::StartTvPlayer { player, .. } => Some(*player),
             _ => None,
         }) {
-            self.tv_wait = Some(TvWait { video: p.video.clone(), player: Some(started), scanned, prefer: None });
+            self.tv_wait =
+                Some(TvWait { video: p.video.clone(), player: Some(started), scanned, prefer: None, continues: Some(continues) });
         }
         if let Some(old) = queue_player.filter(|old| Some(*old) != self.active) {
             fx.insert(0, Effect::Stop(old));
@@ -1355,7 +1417,7 @@ impl App {
             }
         };
         self.active = Some(player);
-        self.last_sent = Some(SentStream { player, stream: play.stream.clone() });
+        self.last_sent = Some(SentStream { player, stream: play.stream.clone(), video_id: video.id.clone() });
         if let Some(slot) = self.players.iter_mut().find(|p| p.id == player) {
             slot.loaded = Some(Loaded { video: video.clone(), play });
         }
@@ -1423,44 +1485,66 @@ impl App {
 
     // ---- the Queue ----------------------------------------------------------
 
-    /// The Queue plays now, or will once the Video played right away ends.
-    fn queue_playing(&self) -> bool {
-        matches!(self.playing, Playing::Queue | Playing::RightAway { then_queue: true })
+    /// The Queue goes on after the Video that plays.
+    fn queue_continues(&self) -> bool {
+        self.playing == Playing::Queue { continues: true }
     }
 
-    /// Add the selected Video to the Queue. When nothing plays, this starts
-    /// the Queue from the top. During a Video played right away, the Queue
-    /// continues after that Video.
+    /// Add the selected Video to the Queue, unless it is already there.
+    /// When nothing plays, this starts the Queue at the Current entry. If
+    /// the Queue was to stop after the Video that plays, it continues instead.
     fn add_to_queue(&mut self, mode: Mode) -> Vec<Effect> {
         let Some(video) = self.selected().cloned() else { return vec![] };
+        if self.queue_row_of(&video.id).is_some() {
+            self.message = Some("Already in the Queue".into());
+            return vec![];
+        }
         self.message = Some(format!("Added to the Queue: {}", video.title));
         self.queue_mut().push(QueueEntry { video, mode, resume: None });
+        if self.queue_continues() {
+            return vec![];
+        }
+        // A Queue that ran out stopped past its last row: it starts, or
+        // goes on, at the Video just added.
+        self.current = self.current.min(self.queue.len() - 1);
         match self.playing {
-            Playing::Nothing => {
-                self.queue_row = 0;
-                self.play_queue()
-            }
-            Playing::RightAway { then_queue: false } => {
-                self.playing = Playing::RightAway { then_queue: true };
-                // A Queue that ran out stopped past its last row: it goes
-                // on at the Video just added.
-                self.queue_row = self.queue_row.min(self.queue.len() - 1);
+            Playing::Nothing => self.play_queue(true),
+            _ => {
+                self.playing = Playing::Queue { continues: true };
                 vec![]
             }
-            _ => vec![],
         }
     }
 
-    /// Play the Queue entry at `queue_row` on the Active Player, with a
-    /// fresh Stream. Looks the Stream up first if it is missing or old.
-    /// Past the last row the Queue stops; it does not wrap to the top.
-    fn play_queue(&mut self) -> Vec<Effect> {
-        let Some(QueueEntry { video, mode, resume }) = self.queue.get(self.queue_row).cloned() else {
+    /// Enter on Queue row `row`: it becomes the Current entry where it
+    /// stands, and plays. If the Queue was stopped, it stops again after
+    /// this Video, unless a Video is added meanwhile. Enter on the row that
+    /// plays is no interruption: the Video starts again where it is, or
+    /// from the beginning within its last 30 seconds.
+    fn play_queue_row(&mut self, row: usize) -> Vec<Effect> {
+        let Some(id) = self.queue.get(row).map(|e| e.video.id.clone()) else { return vec![] };
+        let continues = self.queue_continues();
+        let stop = self.playing_stop();
+        // The interrupted Video may leave the Queue, which moves the rows
+        // below it up one.
+        self.apply_stop(stop, self.queue_playing_row() == Some(row));
+        if let Some(row) = self.queue_row_of(&id) {
+            self.current = row;
+        }
+        self.play_queue(continues)
+    }
+
+    /// Play the Current entry on the Active Player, with a fresh Stream.
+    /// Looks the Stream up first if it is missing or old. Past the last row
+    /// the Queue stops; it does not wrap to the top. After this Video, the
+    /// Queue goes on if `continues`.
+    fn play_queue(&mut self, continues: bool) -> Vec<Effect> {
+        let Some(QueueEntry { video, mode, resume }) = self.queue.get(self.current).cloned() else {
             self.playing = Playing::Nothing;
             self.queue_waits_for = None;
             return vec![];
         };
-        self.playing = Playing::Queue;
+        self.playing = Playing::Queue { continues };
         if self.fresh(&video.id).is_none() {
             self.queue_waits_for = Some(video.id.clone());
             return self.lookup(video.id);
@@ -1473,93 +1557,163 @@ impl App {
         fx
     }
 
-    /// The Queue Video that plays is about to stop before its end. Keep the
-    /// last Now Playing position seen for it with its Queue entry.
-    fn keep_resume_position(&mut self) {
-        if self.playing != Playing::Queue || self.queue_waits_for.is_some() {
-            return;
-        }
-        let Some(sent) = &self.last_sent else { return };
-        let position = self
+    /// Where the Queue Video that plays stops if it stops now: its row, and
+    /// the last Now Playing position seen for it. A stop within its last 30
+    /// seconds counts as its end (ADR 0007). A Video of unknown length
+    /// never counts as ended. `None` when nothing in the Queue plays or its
+    /// position is unknown.
+    fn playing_stop(&self) -> Option<(usize, StopAt)> {
+        let row = self.queue_playing_row()?;
+        let sent = self.last_sent.as_ref()?;
+        let status = self
             .players
             .iter()
             .find(|p| p.id == sent.player)
             .and_then(|p| p.status.as_ref())
-            .filter(|s| s.stream.as_ref() == Some(&sent.stream) && !s.ended)
-            .and_then(|s| s.position);
-        let row = self.queue_row;
-        if let (Some(pos), true) = (position, row < self.queue.len()) {
-            self.queue_mut()[row].resume = Some(pos);
+            .filter(|s| s.stream.as_ref() == Some(&sent.stream) && !s.ended)?;
+        let pos = status.position?;
+        let length = status.duration.or(self.queue[row].video.duration.map(|d| d as f64));
+        if length.is_some_and(|len| pos >= len - END_WINDOW_SECS) {
+            return Some((row, StopAt::End));
+        }
+        Some((row, StopAt::At(pos)))
+    }
+
+    /// The Queue Video that plays is interrupted. Its entry keeps the
+    /// position it stopped at as its Resume position, or leaves the Queue if
+    /// it stopped within its last 30 seconds; then the next row becomes the
+    /// Current entry. Returns whether the entry left.
+    fn interrupt(&mut self) -> bool {
+        let stop = self.playing_stop();
+        self.apply_stop(stop, false)
+    }
+
+    /// Apply a `playing_stop` taken earlier. When the same Video plays again
+    /// right away (`replays`), its entry always stays: within its last 30
+    /// seconds it starts again from the beginning, as an end screen helps
+    /// nobody. Returns whether the entry left.
+    fn apply_stop(&mut self, stop: Option<(usize, StopAt)>, replays: bool) -> bool {
+        match stop {
+            Some((row, StopAt::End)) if !replays => {
+                self.remove_row(row);
+                true
+            }
+            Some((row, at)) => {
+                self.queue_mut()[row].resume = at.resume();
+                false
+            }
+            None => false,
         }
     }
 
-    /// The Video kinetube sent ended, or `n` skipped it. A Queue Video
-    /// leaves the Queue. Then the Queue continues if it was playing.
+    /// The Video kinetube sent ended. Its entry leaves the Queue. Then the
+    /// Current entry plays if the Queue continues. A Video that played on
+    /// while the Current entry's Stream is looked up leaves the Queue too,
+    /// and the Current entry plays once its Stream arrives.
     fn video_ended(&mut self) -> Vec<Effect> {
-        match self.playing {
-            Playing::Nothing => vec![],
-            Playing::Queue => {
-                if self.queue_waits_for.is_none() && self.queue_row < self.queue.len() {
-                    let row = self.queue_row;
-                    self.queue_mut().remove(row);
-                    self.clamp_queue_cursor();
-                }
-                self.play_queue()
+        if self.queue_waits_for.is_some() {
+            if let Some(row) = self.sent_row().filter(|&row| row != self.current) {
+                self.remove_row(row);
             }
-            Playing::RightAway { then_queue: true } => self.play_queue(),
-            Playing::RightAway { then_queue: false } => {
-                self.playing = Playing::Nothing;
-                self.last_sent = None;
-                vec![]
-            }
+            return vec![];
         }
+        if let Some(row) = self.queue_playing_row() {
+            self.remove_row(row);
+        }
+        self.queue_goes_on()
     }
 
-    /// `n`: act as if the Video ended. If nothing plays next, the Player stops.
+    /// The Video that played had its turn. The Current entry plays if the
+    /// Queue continues; otherwise nothing plays.
+    fn queue_goes_on(&mut self) -> Vec<Effect> {
+        let Playing::Queue { continues } = self.playing else { return vec![] };
+        if continues {
+            return self.play_queue(true);
+        }
+        self.playing = Playing::Nothing;
+        self.last_sent = None;
+        vec![]
+    }
+
+    /// `n` (ADR 0007). The skipped entry stays in its row with its Resume
+    /// position, and the next row becomes the Current entry and plays if
+    /// the Queue continues. If nothing plays next, the Player stops.
     fn skip(&mut self) -> Vec<Effect> {
         let player = self.last_sent.as_ref().map(|l| l.player);
-        let fx = self.video_ended();
+        if let Some(row) = self.queue_playing_row() {
+            // After `d` and then `a` of the Video that plays, its row is not
+            // the Current entry, which then already is the next row.
+            let at_current = row == self.current;
+            if !self.interrupt() && at_current {
+                self.current += 1;
+            }
+        }
+        let fx = self.queue_goes_on();
         match (fx.is_empty(), player, self.playing) {
             (true, Some(p), Playing::Nothing) => vec![Effect::Stop(p)],
             _ => fx,
         }
     }
 
+    /// `d`. Removing the Current entry makes the next row the Current
+    /// entry. If its Video plays, it plays on, and the Queue goes on after
+    /// it as before. If it waited for its Stream, the next row plays now.
     fn remove_queue_row(&mut self, i: usize) -> Vec<Effect> {
         if i >= self.queue.len() {
             return vec![];
         }
+        let current_waited = i == self.current && self.queue_waits_for.is_some();
+        self.remove_row(i);
+        if current_waited {
+            self.queue_waits_for = None;
+            return self.play_queue(self.queue_continues());
+        }
+        vec![]
+    }
+
+    /// `J` and `K`. Move the row under the cursor one row down or up. The
+    /// cursor follows the row, and the Current entry stays with its Video.
+    fn move_queue_row(&mut self, by: i64) -> Vec<Effect> {
+        let from = self.queue_cursor;
+        let to = from as i64 + by;
+        if from >= self.queue.len() || to < 0 || to >= self.queue.len() as i64 {
+            return vec![];
+        }
+        let to = to as usize;
+        self.queue_mut().swap(from, to);
+        if self.current == from {
+            self.current = to;
+        } else if self.current == to {
+            self.current = from;
+        }
+        self.queue_cursor = to;
+        vec![]
+    }
+
+    /// Remove Queue row `i`. The Current entry stays with its Video, or
+    /// moves to the next row when `i` is the Current entry.
+    fn remove_row(&mut self, i: usize) {
         self.queue_mut().remove(i);
-        let mut fx = vec![];
-        if i < self.queue_row {
-            self.queue_row -= 1;
-        } else if i == self.queue_row && self.playing == Playing::Queue {
-            if self.queue_waits_for.take().is_some() {
-                // Its Stream never arrived: the next entry plays instead.
-                fx = self.play_queue();
-            } else {
-                // Its Video plays on; the Queue continues after it.
-                self.playing = Playing::RightAway { then_queue: true };
-            }
+        if i < self.current {
+            self.current -= 1;
         }
         self.clamp_queue_cursor();
-        fx
     }
 
     /// Empty the Queue. A Video it is playing plays on, and then the
     /// Player stops.
     fn clear_queue(&mut self) {
         self.queue_mut().clear();
-        self.queue_row = 0;
+        self.current = 0;
         self.queue_cursor = 0;
         self.playing = match self.playing {
-            Playing::Queue if self.queue_waits_for.take().is_some() => Playing::Nothing,
-            Playing::Nothing => Playing::Nothing,
-            _ => Playing::RightAway { then_queue: false },
+            Playing::Queue { .. } if self.queue_waits_for.take().is_none() => Playing::Queue { continues: false },
+            _ => Playing::Nothing,
         };
     }
 
-    /// Every change to the Queue goes through here, so each one is saved.
+    /// Every change to the Queue's rows goes through here, so each one is
+    /// saved. `update` saves a change of the Current entry too.
     fn queue_mut(&mut self) -> &mut Vec<QueueEntry> {
         self.queue_unsaved = true;
         &mut self.queue
@@ -1593,7 +1747,7 @@ impl App {
     /// open: the TV's kinetube app exited. The Queue is kept, with the
     /// position the Video reached, and nothing plays next.
     fn player_stopped(&mut self) {
-        self.keep_resume_position();
+        self.interrupt();
         self.last_sent = None;
         self.playing = Playing::Nothing;
         self.queue_waits_for = None;
@@ -1602,8 +1756,8 @@ impl App {
     // ---- the TV ---------------------------------------------------------------
 
     /// Scan the network for a TV, then play `video` on it.
-    fn find_tv(&mut self, video: Video, prefer: Option<String>) -> Vec<Effect> {
-        self.tv_wait = Some(TvWait { video, player: None, scanned: true, prefer });
+    fn find_tv(&mut self, video: Video, prefer: Option<String>, continues: Option<bool>) -> Vec<Effect> {
+        self.tv_wait = Some(TvWait { video, player: None, scanned: true, prefer, continues });
         self.message = Some("Looking for the TV…".into());
         vec![Effect::FindTvs]
     }
@@ -1642,7 +1796,7 @@ impl App {
         self.write_log(LogKind::Ok, format!("TV: {} at {}", pick.name, tv.address));
         self.saved_tv = Some(tv.clone());
         let mut fx = vec![Effect::SaveTv(tv)];
-        fx.extend(self.play_now(&Pending { video: wait.video, mode: Mode::Watch, target: Target::TvPlayer }, true));
+        fx.extend(self.play_now(&Pending { video: wait.video, mode: Mode::Watch, target: Target::TvPlayer }, true, wait.continues));
         fx
     }
 
@@ -1654,7 +1808,7 @@ impl App {
             return vec![];
         }
         let prefer = self.saved_tv.take().map(|tv| tv.serial);
-        self.find_tv(wait.video, prefer)
+        self.find_tv(wait.video, prefer, wait.continues)
     }
 
     // ---- the TV list -----------------------------------------------------------
@@ -1739,7 +1893,7 @@ impl App {
             self.last_sent = sent_elsewhere;
         }
         if let Some(Effect::StartTvPlayer { player, .. }) = started.first() {
-            self.tv_wait = Some(TvWait { video, player: Some(*player), scanned: true, prefer: None });
+            self.tv_wait = Some(TvWait { video, player: Some(*player), scanned: true, prefer: None, continues: None });
         }
         fx.extend(started);
         fx
@@ -1772,10 +1926,11 @@ impl App {
     }
 
     /// A closed Player takes nothing with it: the Queue stays, and the next
-    /// start of the Queue plays its top entry. The runtime lets go of it too.
+    /// start of the Queue plays its Current entry. The runtime lets go of it
+    /// too.
     fn forget_player(&mut self, player: PlayerId) -> Vec<Effect> {
         if self.last_sent.as_ref().is_some_and(|l| l.player == player) {
-            self.keep_resume_position();
+            self.interrupt();
         }
         self.players.retain(|p| p.id != player);
         if self.active == Some(player) {

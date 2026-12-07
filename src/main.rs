@@ -16,7 +16,7 @@ use tokio::sync::{Semaphore, mpsc, oneshot};
 use kinetube::app::{App, Effect, Key, LogKind, Msg, PlayerId, Saved, TICK_MS};
 use kinetube::look::Look;
 use kinetube::saved;
-use kinetube::domain::{Play, QueueEntry, Tv};
+use kinetube::domain::{Play, Tv};
 use kinetube::tv::TvPlayer;
 use kinetube::player::{self, Backend, Ipc, Status};
 use kinetube::ui::{self, View};
@@ -89,7 +89,7 @@ async fn run(
 
     let (mut app, effects) = App::with_saved(Saved {
         look: load_look(),
-        queue: load_queue(),
+        queue: saved::parse_queue(&read_state("queue")),
         quality: saved::parse_quality(&read_state("quality")),
         tv: saved::parse_tv(&read_state("tv")),
     });
@@ -299,7 +299,7 @@ impl Runtime {
     fn perform(&mut self, effect: Effect) {
         match &effect {
             Effect::PollStatus(_) | Effect::FetchThumbnail(_) | Effect::FetchDetails(_) => {}
-            Effect::SaveQueue(q) => log(&format!("effect SaveQueue ({} entries)", q.len())),
+            Effect::SaveQueue(q) => log(&format!("effect SaveQueue ({} entries)", q.entries.len())),
             _ => log(&format!("effect {effect:?}")),
         }
         let tx = self.tx.clone();
@@ -627,10 +627,6 @@ fn load_look() -> Look {
 
 fn save_look(look: &Look) {
     save_state("look", "the Look", &look.to_text());
-}
-
-fn load_queue() -> Vec<QueueEntry> {
-    saved::parse_queue(&read_state("queue"))
 }
 
 fn log_path() -> PathBuf {
