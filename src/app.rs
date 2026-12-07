@@ -631,6 +631,12 @@ impl App {
         self.queue.iter().position(|e| &e.video.id == id)
     }
 
+    /// The Current entry: the Queue row that plays, or that plays next when
+    /// the Queue starts. `None` once the Queue ran past its last row.
+    pub fn current_entry(&self) -> Option<usize> {
+        (self.queue_row < self.queue.len()).then_some(self.queue_row)
+    }
+
     /// Seconds of the Video at Queue `row` already watched: Now Playing for
     /// the row that plays, its Resume position for the others.
     pub fn queue_played(&self, row: usize) -> Option<f64> {
@@ -1315,7 +1321,12 @@ impl App {
                 self.queue_row = i;
                 Playing::Queue { continues: true }
             }
-            None => Playing::Queue { continues },
+            None => {
+                let row = self.queue_row.min(self.queue.len());
+                self.queue_mut().insert(row, QueueEntry { video: p.video.clone(), mode: p.mode, resume: None });
+                self.queue_row = row;
+                Playing::Queue { continues }
+            }
         };
         self.queue_waits_for = None;
         if let Some(started) = fx.iter().find_map(|e| match e {

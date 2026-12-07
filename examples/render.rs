@@ -66,13 +66,13 @@ fn main() {
     show("filtering", &app);
     app.update(Msg::Key(Key::Esc));
 
-    // More Queue entries, one in Listen, while a Video played right away.
+    // More Queue entries, one in Listen, after the Video Enter played.
     app.update(Msg::Key(Key::Char('j')));
     app.update(Msg::Key(Key::Char('a')));
     app.update(Msg::Key(Key::Char('j')));
     app.update(Msg::Key(Key::Char('A')));
     app.update(Msg::Key(Key::Char('5')));
-    show("queue tab, a Video played right away", &app);
+    show("queue tab, the Video Enter played on row 1", &app);
     // Start the Queue at row 1: its Stream is looked up first.
     app.update(Msg::Key(Key::Char('j')));
     app.update(Msg::Key(Key::Enter));
