@@ -1,6 +1,6 @@
 # 0007: The Queue keeps a Current entry, and skipped Videos stay in it
 
-**Status:** proposed, 2026-12-06. Replaces two rules of ADR 0005: "A Video leaves the Queue when it ends or is skipped" and "Playing a Video right away does not touch the Queue".
+**Status:** accepted, 2026-12-07. Replaces two rules of ADR 0005: "A Video leaves the Queue when it ends or is skipped" and "Playing a Video right away does not touch the Queue".
 
 ## Context
 
