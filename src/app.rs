@@ -878,6 +878,8 @@ impl App {
                 }
             }
             Key::Char('d') if queue_tab => self.remove_queue_row(self.queue_cursor),
+            Key::Char('J') if queue_tab => self.move_queue_row(1),
+            Key::Char('K') if queue_tab => self.move_queue_row(-1),
             Key::Char('C') if queue_tab && !self.queue.is_empty() => {
                 self.mode = InputMode::ClearQueue;
                 vec![]
@@ -1547,6 +1549,25 @@ impl App {
             self.queue_waits_for = None;
             return self.play_queue();
         }
+        vec![]
+    }
+
+    /// `J` and `K`. Move the row under the cursor one row down or up. The
+    /// cursor follows the row, and the Current entry stays with its Video.
+    fn move_queue_row(&mut self, by: i64) -> Vec<Effect> {
+        let from = self.queue_cursor;
+        let to = from as i64 + by;
+        if from >= self.queue.len() || to < 0 || to >= self.queue.len() as i64 {
+            return vec![];
+        }
+        let to = to as usize;
+        self.queue_mut().swap(from, to);
+        if self.queue_row == from {
+            self.queue_row = to;
+        } else if self.queue_row == to {
+            self.queue_row = from;
+        }
+        self.queue_cursor = to;
         vec![]
     }
 
