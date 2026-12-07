@@ -20,7 +20,7 @@
 
 **Stream**: the playable address of a Video in one Mode. A Stream expires after a few hours.
 
-**Prefetch**: looking up a Video's Streams before play is pressed, so playback starts without waiting. A Prefetch starts once the cursor rests on a Video. It is cancelled when the cursor rests on another Video, unless a play is waiting for it or the Video is in the Queue. When no lookup runs, every Queue entry without a fresh Stream is Prefetched too, one at a time, from the row that plays downwards and then the rows above it. Only one Prefetch runs at a time. A Prefetch runs at low CPU priority, so a play that waits for a running one starts a Race.
+**Prefetch**: looking up a Video's Streams before play is pressed, so playback starts without waiting. A Prefetch starts once the cursor rests on a Video. It is cancelled when the cursor rests on another Video, unless a play is waiting for it or the Video is in the Queue. When no lookup runs, every Queue entry without a fresh Stream is Prefetched too, one at a time, from the Current entry downwards and then the rows above it. Only one Prefetch runs at a time. A Prefetch runs at low CPU priority, so a play that waits for a running one starts a Race.
 
 **Race**: a play lookup started beside a running Prefetch of the same Video, at normal priority, because the play waits for it. The first successful answer plays, and the other lookup is cancelled. A play that waits for a Prefetch still waiting its turn takes its place instead, at normal priority.
 
@@ -40,9 +40,11 @@
 
 **Active Player**: the Player that play, Queue and transport commands go to. The most recently started Player becomes the Active Player.
 
-**Queue**: the ordered list of Videos still to watch. kinetube has one Queue, kept between runs. Starting the Queue plays it on the Active Player, and when one Video ends, the next one starts. After the last Video the Queue stops; it does not start again from the top. A Video leaves the Queue when it ends or is skipped. A half-watched Video resumes at its Resume position. Playing a Video right away does not change the Queue; when that Video ends, the Queue continues if it was playing or a Video was added to it meanwhile. Playing a Video right away that is in the Queue plays it as its Queue entry, from its Resume position. The Queue tab shows how much of each Video was played, out of its length. Not a YouTube playlist.
+**Queue**: the ordered list of Videos to watch, kept between runs. kinetube has one Queue, and it never holds the same Video twice. Starting the Queue plays its Current entry on the Active Player. When that Video ends, the next row becomes the Current entry and plays. After the last row the Queue stops; it does not start again from the top. A Video leaves the Queue when it ends, and a Video stopped within its last 30 seconds counts as ended. A skipped or interrupted Video stays in the Queue with its Resume position, to come back to later. Playing a Video puts it in the Queue at the Current entry, and the entry that was there moves down one. If the Queue was stopped, it stops again after that Video, unless a Video was added meanwhile. Adding a Video puts it at the bottom, and if nothing plays, the Queue starts. The Queue tab shows how much of each Video was played, out of its length. Not a YouTube playlist.
 
-**Resume position**: where a Queue Video stopped before its end, kept with its Queue entry and saved with the Queue. It is taken from Now Playing when the Video is interrupted: by a Video played right away, by starting the Queue at another row, by a Player that closes, or by quitting kinetube. The next start of the Queue on that entry starts there.
+**Current entry**: the Queue entry that is playing, or that plays next when the Queue starts. The rows above it are Videos skipped or left unfinished; the rows below it come next. Playing a Queue entry makes it the Current entry where it stands, and no row moves. Skipping makes the next row the Current entry. The Current entry stays with its Video when rows are moved, and removing it makes the next row the Current entry. It is kept between runs with the Queue.
+
+**Resume position**: where a Queue Video stopped before its end, kept with its Queue entry and saved with the Queue. It is taken from Now Playing when the Video is interrupted: by playing another Video, by skipping it, by a Player that closes, or by quitting kinetube. The next play of that entry starts there.
 
 **Now Playing**: the Video the Active Player is on, with its position, length and paused state.
 

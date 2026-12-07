@@ -1,6 +1,6 @@
 # 0005: kinetube holds one Queue, and Players play one Video at a time
 
-**Status:** accepted, 2026-12-04
+**Status:** accepted, 2026-12-04. ADR 0007 (proposed) replaces its rules for skipping and for playing a Video right away.
 
 ## Context
 
