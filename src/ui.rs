@@ -588,20 +588,19 @@ fn draw_queue(f: &mut Frame, area: Rect, app: &App, th: &Palette) {
             let listen = if e.mode == Mode::Listen { "Listen · " } else { "" };
             let title = &e.video.title;
             let time = Cell::from(Line::from(time).right_aligned());
-            if Some(i) == finding {
-                Row::new(vec![Cell::from(format!("…  {}. finding stream · {listen}{title}", i + 1)), time])
-                    .style(Style::new().fg(th.warn))
+            // A row still to come draws only its time dimmed.
+            let (mark, note, style, time) = if Some(i) == finding {
+                ("…", "finding stream · ", Style::new().fg(th.warn), time)
             } else if Some(i) == playing {
-                Row::new(vec![Cell::from(format!("♪  {}. {listen}{title}", i + 1)), time])
-                    .style(Style::new().fg(th.accent))
+                ("♪", "", Style::new().fg(th.accent), time)
             } else if Some(i) == current {
-                Row::new(vec![Cell::from(format!("●  {}. {listen}{title}", i + 1)), time])
-                    .style(Style::new().fg(th.accent))
+                ("●", "", Style::new().fg(th.accent), time)
             } else if i < behind {
-                Row::new(vec![Cell::from(format!("·  {}. {listen}{title}", i + 1)), time]).style(th.dim())
+                ("·", "", th.dim(), time)
             } else {
-                Row::new(vec![Cell::from(format!("   {}. {listen}{title}", i + 1)), time.style(th.dim())])
-            }
+                (" ", "", Style::new(), time.style(th.dim()))
+            };
+            Row::new(vec![Cell::from(format!("{mark}  {}. {note}{listen}{title}", i + 1)), time]).style(style)
         })
         .collect();
     let asking = app.input_mode() == InputMode::ClearQueue;

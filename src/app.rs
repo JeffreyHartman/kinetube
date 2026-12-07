@@ -1205,8 +1205,8 @@ impl App {
         fx
     }
 
-    /// Prefetch the next Queue entry without a fresh Stream, from the row
-    /// that plays downwards and then the rows above it. Only when no lookup
+    /// Prefetch the next Queue entry without a fresh Stream, from the Current
+    /// entry downwards and then the rows above it. Only when no lookup
     /// runs: one lookup is ~7 s of CPU, 30 s or more while a Video plays.
     fn prefetch_queue(&mut self) -> Option<Effect> {
         if self.prefetching.is_some() || !self.in_flight.is_empty() || self.queue.is_empty() {
@@ -1712,7 +1712,8 @@ impl App {
         };
     }
 
-    /// Every change to the Queue goes through here, so each one is saved.
+    /// Every change to the Queue's rows goes through here, so each one is
+    /// saved. `update` saves a change of the Current entry too.
     fn queue_mut(&mut self) -> &mut Vec<QueueEntry> {
         self.queue_unsaved = true;
         &mut self.queue
@@ -1925,7 +1926,8 @@ impl App {
     }
 
     /// A closed Player takes nothing with it: the Queue stays, and the next
-    /// start of the Queue plays its top entry. The runtime lets go of it too.
+    /// start of the Queue plays its Current entry. The runtime lets go of it
+    /// too.
     fn forget_player(&mut self, player: PlayerId) -> Vec<Effect> {
         if self.last_sent.as_ref().is_some_and(|l| l.player == player) {
             self.interrupt();

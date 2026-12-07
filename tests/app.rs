@@ -307,9 +307,19 @@ fn load_at(player: PlayerId, id: &str, title: &str, mode: Mode, seconds: f64) ->
 
 /// The Player reports Now Playing: this Video's Stream at `position`.
 fn at(app: &mut App, player: PlayerId, id: &str, mode: Mode, position: f64) -> Vec<Effect> {
+    now_playing(app, player, id, mode, position, None)
+}
+
+/// The Player reports Now Playing: this Video's Stream at `position`, out of
+/// a length of `length` seconds.
+fn at_of(app: &mut App, player: PlayerId, id: &str, mode: Mode, position: f64, length: f64) -> Vec<Effect> {
+    now_playing(app, player, id, mode, position, Some(length))
+}
+
+fn now_playing(app: &mut App, player: PlayerId, id: &str, mode: Mode, position: f64, length: Option<f64>) -> Vec<Effect> {
     app.update(Msg::PlayerStatus {
         player,
-        result: Ok(Status { stream: Some(stream(id, mode)), position: Some(position), ..Default::default() }),
+        result: Ok(Status { stream: Some(stream(id, mode)), position: Some(position), duration: length, ..Default::default() }),
     })
 }
 
@@ -1215,7 +1225,7 @@ fn d_on_a_row_still_finding_its_stream_plays_the_next_entry() {
 }
 
 #[test]
-fn closing_the_player_keeps_the_queue_and_the_next_start_plays_the_top_entry() {
+fn closing_the_player_keeps_the_queue_and_the_next_start_plays_the_current_entry() {
     let mut app = all_resolved();
     press(&mut app, "aja"); // a1 plays, b2
     app.update(Msg::PlayerStarted { player: P1, result: Ok(()) });
@@ -1227,7 +1237,7 @@ fn closing_the_player_keeps_the_queue_and_the_next_start_plays_the_top_entry() {
     assert_eq!(
         no_saves(press(&mut app, "a")),
         vec![start(P2, "a1", "Lofi beats to study to", Mode::Watch)],
-        "nothing plays, so a starts the Queue from the top in a new Player"
+        "nothing plays, so a starts the Queue at its Current entry, a1, in a new Player"
     );
     assert_eq!(queue_ids(&app), vec!["a1", "b2", "c3"]);
 }
@@ -1328,15 +1338,6 @@ fn a_video_that_ended_leaves_no_position_behind() {
 }
 
 // ---- a stop in the last 30 seconds counts as the end (ADR 0007) -------------
-
-/// The Player reports Now Playing: this Video's Stream at `position`, out of
-/// a length of `length` seconds.
-fn at_of(app: &mut App, player: PlayerId, id: &str, mode: Mode, position: f64, length: f64) -> Vec<Effect> {
-    app.update(Msg::PlayerStatus {
-        player,
-        result: Ok(Status { stream: Some(stream(id, mode)), position: Some(position), duration: Some(length), ..Default::default() }),
-    })
-}
 
 #[test]
 fn n_in_the_last_30_seconds_removes_the_entry() {
@@ -2306,7 +2307,7 @@ fn a_queue_prefetch_is_not_cancelled_when_the_cursor_rests_elsewhere() {
 }
 
 #[test]
-fn the_queue_is_prefetched_from_the_row_that_plays_downwards_then_above_it() {
+fn the_queue_is_prefetched_from_the_current_entry_downwards_then_above_it() {
     let queue = ["a1", "b2", "c3"]
         .map(|id| QueueEntry { video: video(id, id, "Somebody"), mode: Mode::Watch, resume: None })
         .to_vec();
