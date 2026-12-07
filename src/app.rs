@@ -1447,16 +1447,22 @@ impl App {
         self.playing == Playing::Queue { continues: true }
     }
 
-    /// Add the selected Video to the Queue. When nothing plays, this starts
-    /// the Queue from the top. If the Queue was to stop after the Video that
-    /// plays, it continues instead.
+    /// Add the selected Video to the Queue, unless it is already there.
+    /// When nothing plays, this starts the Queue at the Current entry. If
+    /// the Queue was to stop after the Video that plays, it continues instead.
     fn add_to_queue(&mut self, mode: Mode) -> Vec<Effect> {
         let Some(video) = self.selected().cloned() else { return vec![] };
+        if self.queue.iter().any(|e| e.video.id == video.id) {
+            self.message = Some("Already in the Queue".into());
+            return vec![];
+        }
         self.message = Some(format!("Added to the Queue: {}", video.title));
         self.queue_mut().push(QueueEntry { video, mode, resume: None });
         match self.playing {
             Playing::Nothing => {
-                self.queue_row = 0;
+                // A Queue that ran out stopped past its last row: it starts
+                // at the Video just added.
+                self.queue_row = self.queue_row.min(self.queue.len() - 1);
                 self.play_queue()
             }
             Playing::Queue { continues: false } => {
