@@ -82,10 +82,19 @@ sub onStall()
     m.video.control = "stop"
 end sub
 
-' The remote's play/pause, forward and back buttons go to the Video node.
-' Back is not handled here, so it exits the app.
+' OK pauses a playing Video and resumes a paused one. Every other key goes
+' to the Video node, which handles play/pause, forward and back. Back is not
+' handled here, so it exits the app.
 function onKeyEvent(key as String, press as Boolean) as Boolean
-    return false
+    if key <> "OK" then return false
+    if press then
+        if m.video.state = "paused" then
+            m.video.control = "resume"
+        else if m.video.state = "playing" or m.video.state = "buffering" then
+            m.video.control = "pause"
+        end if
+    end if
+    return true
 end function
 ]]></script>
   <children>
