@@ -923,6 +923,10 @@ impl App {
     // ---- tabs and Feeds ---------------------------------------------------
 
     fn switch_tab(&mut self, tab: Tab) -> Vec<Effect> {
+        if tab == Tab::Queue && self.tab != Tab::Queue {
+            // The Queue tab opens on the Current entry.
+            self.queue_cursor = self.current_entry().unwrap_or(self.queue.len().saturating_sub(1));
+        }
         self.tab = tab;
         let mut fx = self.ensure_loaded();
         fx.extend(self.selection_changed());

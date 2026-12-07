@@ -573,6 +573,10 @@ fn draw_queue(f: &mut Frame, area: Rect, app: &App, th: &Palette) {
     }
     let playing = app.queue_playing_row();
     let finding = app.queue_finding_stream();
+    // Rows above the Current entry were skipped or left unfinished. Past the
+    // last row, every row is behind the Queue.
+    let current = app.current_entry();
+    let behind = current.unwrap_or(queue.len());
     let times: Vec<String> = (0..queue.len()).map(|i| queue_time(&queue[i].video, app.queue_played(i))).collect();
     let time_width = times.iter().map(|t| t.chars().count()).max().unwrap_or(0) as u16;
     let rows: Vec<Row> = queue
@@ -590,6 +594,11 @@ fn draw_queue(f: &mut Frame, area: Rect, app: &App, th: &Palette) {
             } else if Some(i) == playing {
                 Row::new(vec![Cell::from(format!("♪  {}. {listen}{title}", i + 1)), time])
                     .style(Style::new().fg(th.accent))
+            } else if Some(i) == current {
+                Row::new(vec![Cell::from(format!("●  {}. {listen}{title}", i + 1)), time])
+                    .style(Style::new().fg(th.accent))
+            } else if i < behind {
+                Row::new(vec![Cell::from(format!("·  {}. {listen}{title}", i + 1)), time]).style(th.dim())
             } else {
                 Row::new(vec![Cell::from(format!("   {}. {listen}{title}", i + 1)), time.style(th.dim())])
             }
@@ -618,7 +627,7 @@ fn draw_queue_keys(f: &mut Frame, area: Rect, th: &Palette) {
     let text = vec![
         Line::from(Span::styled(th.title("Queue keys"), Style::new().fg(th.accent).bold())),
         Line::from(""),
-        Line::from("Enter  start the Queue here"),
+        Line::from("Enter  play this row"),
         Line::from("d      remove this Video"),
         Line::from("C      clear the Queue"),
         Line::from("Space  pause / resume"),
@@ -696,7 +705,7 @@ fn draw_help(f: &mut Frame, th: &Palette) {
         ("Filter this list", "/ then type · Enter keep · Esc clear"),
         ("Search YouTube", "s (on a Channel tab: search that Channel)"),
         ("Play", "Enter · l listen (audio only)"),
-        ("Queue", "a add · A add in Listen · 5 Queue tab (Enter start here · d remove · C clear)"),
+        ("Queue", "a add · A add in Listen · 5 Queue tab (Enter play here · d remove · C clear)"),
         ("New player", "P play in another window · p switch Active Player"),
         ("TV", "t play on the TV (Watch only) · t again: the TV list"),
         ("Player", "Space pause · n next · ← → seek 10s"),
