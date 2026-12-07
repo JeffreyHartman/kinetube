@@ -2113,3 +2113,49 @@ fn enter_on_row_3_plays_row_3_and_keeps_the_rows_above() {
     assert_eq!(queue_ids(&app), ["a1", "b2", "c3"]);
     assert_eq!(app.current_entry(), Some(2));
 }
+
+#[test]
+fn a_on_a_video_in_the_queue_changes_nothing_and_says_so() {
+    let mut app = playing_a1();
+    press(&mut app, "j");
+    press(&mut app, "a"); // b2 joins the Queue
+    assert_eq!(press(&mut app, "a"), vec![], "no save, no lookup");
+    assert_eq!(queue_ids(&app), vec!["a1", "b2"]);
+    assert_eq!(app.message(), Some("Already in the Queue"));
+}
+
+#[test]
+fn a_with_nothing_playing_starts_the_queue_at_the_current_entry() {
+    let queue = vec![
+        QueueEntry { video: video("b2", "Rainy jazz cafe", "Cafe Music"), mode: Mode::Watch, resume: None },
+        QueueEntry { video: video("c3", "Synthwave for coding", "Neon"), mode: Mode::Watch, resume: None },
+    ];
+    let (mut app, _) = App::with_saved(Saved { queue, ..Default::default() });
+    app.update(Msg::FeedLoaded { feed: Feed::Home, result: Ok(three()) });
+    resolve_ok(&mut app, "a1");
+    resolve_ok(&mut app, "c3");
+    press(&mut app, "5j");
+    key(&mut app, Key::Enter); // c3, row 2 of 3 after a1 joins below
+    app.update(Msg::PlayerStarted { player: P1, result: Ok(()) });
+    app.update(Msg::PlayerStatus { player: P1, result: Err("player closed".into()) });
+    assert_eq!(app.queue_playing_row(), None);
+    press(&mut app, "1");
+    assert_eq!(
+        no_saves(press(&mut app, "a")),
+        vec![start(P2, "c3", "Synthwave for coding", Mode::Watch)],
+        "a1 joins at the end, and the Queue starts at the Current entry"
+    );
+    assert_eq!(queue_ids(&app), vec!["b2", "c3", "a1"]);
+    assert_eq!(app.queue_playing_row(), Some(1));
+}
+
+#[test]
+fn a_on_an_empty_queue_plays_the_video_just_added() {
+    let mut app = all_resolved();
+    press(&mut app, "j");
+    assert_eq!(
+        no_saves(press(&mut app, "a")),
+        vec![start(P1, "b2", "Rainy jazz cafe", Mode::Watch)]
+    );
+    assert_eq!(queue_ids(&app), vec!["b2"]);
+}
