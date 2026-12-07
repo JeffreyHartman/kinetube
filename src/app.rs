@@ -23,6 +23,8 @@ const DETAILS_REST_TICKS: u64 = 2;
 const POLL_EVERY_TICKS: u64 = 5;
 /// Streams expire after ~6h; look them up again after 4h.
 const STREAM_FRESH_TICKS: u64 = 4 * 60 * 60 * 1000 / TICK_MS;
+/// A Video stopped this close to its end counts as ended (ADR 0007).
+const END_WINDOW_SECS: f64 = 30.0;
 
 /// Keys the app reacts to, independent of the terminal library.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -869,9 +871,13 @@ impl App {
 
             // Queue tab rows.
             Key::Enter if queue_tab => {
-                if self.queue_cursor < self.queue.len() {
+                if let Some(id) = self.queue.get(self.queue_cursor).map(|e| e.video.id.clone()) {
+                    // The interrupted Video may leave the Queue, which
+                    // moves the rows below it up one.
                     self.keep_resume_position();
-                    self.queue_row = self.queue_cursor;
+                    if let Some(row) = self.queue.iter().position(|e| e.video.id == id) {
+                        self.queue_row = row;
+                    }
                     self.play_queue()
                 } else {
                     vec![]
@@ -1505,20 +1511,31 @@ impl App {
     }
 
     /// The Queue Video that plays is about to stop before its end. Keep the
-    /// last Now Playing position seen for it with its Queue entry.
-    fn keep_resume_position(&mut self) {
-        let Some(row) = self.queue_playing_row() else { return };
-        let Some(sent) = &self.last_sent else { return };
-        let position = self
+    /// last Now Playing position seen for it with its Queue entry. A stop
+    /// within its last 30 seconds counts as its end (ADR 0007): the entry
+    /// leaves the Queue instead, and the next row becomes the Current entry.
+    /// A Video of unknown length always keeps its position. Returns whether
+    /// the entry left.
+    fn keep_resume_position(&mut self) -> bool {
+        let Some(row) = self.queue_playing_row() else { return false };
+        let Some(sent) = &self.last_sent else { return false };
+        let Some(status) = self
             .players
             .iter()
             .find(|p| p.id == sent.player)
             .and_then(|p| p.status.as_ref())
             .filter(|s| s.stream.as_ref() == Some(&sent.stream) && !s.ended)
-            .and_then(|s| s.position);
-        if let Some(pos) = position {
-            self.queue_mut()[row].resume = Some(pos);
+        else {
+            return false;
+        };
+        let Some(pos) = status.position else { return false };
+        let length = status.duration.or(self.queue[row].video.duration.map(|d| d as f64));
+        if length.is_some_and(|len| pos >= len - END_WINDOW_SECS) {
+            self.remove_row(row);
+            return true;
         }
+        self.queue_mut()[row].resume = Some(pos);
+        false
     }
 
     /// The Video kinetube sent ended. Its entry leaves the Queue. Then the
@@ -1548,8 +1565,8 @@ impl App {
     fn skip(&mut self) -> Vec<Effect> {
         let player = self.last_sent.as_ref().map(|l| l.player);
         if let Some(row) = self.queue_playing_row() {
-            self.keep_resume_position();
-            self.queue_row = row + 1;
+            let ended = self.keep_resume_position();
+            self.queue_row = if ended { row } else { row + 1 };
         }
         let fx = self.queue_goes_on();
         match (fx.is_empty(), player, self.playing) {
