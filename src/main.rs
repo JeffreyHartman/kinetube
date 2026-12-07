@@ -87,12 +87,9 @@ async fn run(
     let cell_aspect = font.height as f32 / font.width.max(1) as f32;
     let mut view = View { thumbs: HashMap::new(), frame: 0, cell_aspect };
 
-    let queue_text = read_state("queue");
-    let queue = saved::parse_queue(&queue_text);
     let (mut app, effects) = App::with_saved(Saved {
         look: load_look(),
-        queue,
-        current: saved::parse_current(&queue_text),
+        queue: saved::parse_queue(&read_state("queue")),
         quality: saved::parse_quality(&read_state("quality")),
         tv: saved::parse_tv(&read_state("tv")),
     });
@@ -302,7 +299,7 @@ impl Runtime {
     fn perform(&mut self, effect: Effect) {
         match &effect {
             Effect::PollStatus(_) | Effect::FetchThumbnail(_) | Effect::FetchDetails(_) => {}
-            Effect::SaveQueue(q, _) => log(&format!("effect SaveQueue ({} entries)", q.len())),
+            Effect::SaveQueue(q) => log(&format!("effect SaveQueue ({} entries)", q.entries.len())),
             _ => log(&format!("effect {effect:?}")),
         }
         let tx = self.tx.clone();
@@ -402,7 +399,7 @@ impl Runtime {
             }
             Effect::CopyText(text) => copy_to_clipboard(&text),
             Effect::SaveLook(look) => save_look(&look),
-            Effect::SaveQueue(queue, current) => save_state("queue", "the Queue", &saved::queue_text(&queue, current)),
+            Effect::SaveQueue(queue) => save_state("queue", "the Queue", &saved::queue_text(&queue)),
             Effect::SaveQuality(quality) => save_state("quality", "the Quality", &saved::quality_text(quality)),
             other => {
                 let player = match &other {
