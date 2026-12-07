@@ -2159,3 +2159,75 @@ fn a_on_an_empty_queue_plays_the_video_just_added() {
     );
     assert_eq!(queue_ids(&app), vec!["b2"]);
 }
+
+#[test]
+fn capital_j_and_k_move_the_queue_row_and_the_cursor_follows() {
+    let mut app = queue_b2_c3_while_a1_plays();
+    press(&mut app, "5j"); // cursor on b2
+    press(&mut app, "J");
+    assert_eq!(queue_ids(&app), vec!["a1", "c3", "b2"]);
+    press(&mut app, "k"); // the cursor was on row 3, now row 2
+    assert_eq!(queue_ids(&app), vec!["a1", "c3", "b2"], "k only moves the cursor");
+    press(&mut app, "j");
+    press(&mut app, "K");
+    assert_eq!(queue_ids(&app), vec!["a1", "b2", "c3"]);
+    press(&mut app, "K");
+    assert_eq!(queue_ids(&app), vec!["b2", "a1", "c3"], "the cursor followed b2 up");
+}
+
+#[test]
+fn capital_j_on_the_last_row_and_k_on_the_first_change_nothing() {
+    let mut app = queue_b2_c3_while_a1_plays();
+    press(&mut app, "5");
+    assert_eq!(press(&mut app, "K"), vec![]);
+    press(&mut app, "G");
+    assert_eq!(press(&mut app, "J"), vec![]);
+    assert_eq!(queue_ids(&app), vec!["a1", "b2", "c3"]);
+}
+
+#[test]
+fn moving_rows_keeps_the_current_entry_with_its_video() {
+    let mut app = queue_b2_c3_while_a1_plays();
+    assert_eq!(app.current_entry(), Some(0));
+    press(&mut app, "5J"); // the cursor is on the Current entry a1
+    assert_eq!(queue_ids(&app), vec!["b2", "a1", "c3"]);
+    assert_eq!(app.current_entry(), Some(1));
+    press(&mut app, "J");
+    assert_eq!(app.current_entry(), Some(2));
+    assert_eq!(queue_ids(&app), vec!["b2", "c3", "a1"]);
+    press(&mut app, "ggJJ"); // b2 moves down past c3 and a1
+    assert_eq!(queue_ids(&app), vec!["c3", "a1", "b2"]);
+    assert_eq!(app.current_entry(), Some(1), "a1 is still the Current entry");
+}
+
+#[test]
+fn every_row_move_saves_the_queue() {
+    let mut app = queue_b2_c3_while_a1_plays();
+    press(&mut app, "5");
+    assert_eq!(saves(&press(&mut app, "J")), vec![vec!["b2", "a1", "c3"]]);
+    assert_eq!(saves(&press(&mut app, "K")), vec![vec!["a1", "b2", "c3"]]);
+}
+
+#[test]
+fn moving_rows_never_changes_what_plays() {
+    let mut app = queue_b2_c3_while_a1_plays();
+    assert_eq!(no_saves(press(&mut app, "5J")), vec![]);
+    // a1 is now row 2; when it ends, c3 follows it.
+    assert_eq!(no_saves(ended(&mut app, P1, "a1", Mode::Watch)), vec![load(P1, "c3", "Synthwave for coding", Mode::Watch)]);
+}
+
+#[test]
+fn d_on_the_playing_current_entry_sends_nothing_to_the_player_and_the_next_row_plays_after() {
+    let mut app = queue_b2_c3_while_a1_plays();
+    assert_eq!(no_saves(press(&mut app, "5d")), vec![]);
+    assert_eq!(app.current_entry(), Some(0));
+    assert_eq!(queue_ids(&app), vec!["b2", "c3"]);
+    assert_eq!(ended(&mut app, P1, "a1", Mode::Watch), vec![load(P1, "b2", "Rainy jazz cafe", Mode::Watch)]);
+}
+
+#[test]
+fn capital_c_while_a_video_plays_sends_nothing_to_the_player_and_nothing_follows() {
+    let mut app = queue_b2_c3_while_a1_plays();
+    assert_eq!(no_saves(press(&mut app, "5Cy")), vec![]);
+    assert_eq!(no_saves(ended(&mut app, P1, "a1", Mode::Watch)), vec![], "the Video ended, nothing follows");
+}
