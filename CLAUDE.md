@@ -77,7 +77,16 @@ kinetube must run well on old Intel Macs: dual core, about 7 W, macOS 14 at most
 
   Update it with `pip install --upgrade "yt-dlp[default]"` whenever the folder build is updated; the debug log file shows the helper's yt-dlp version at start. Without the venv, or once the helper is given up (not ready in 20 s, exited, a lookup child died, or no answer in 120 s), lookups use the folder build, and the Log says why once.
 
-On Linux, `Backend::detect` falls back to mpv, and cookies default to Firefox.
+On Linux, `Backend::detect` falls back to mpv, and cookies default to Firefox. The folder build exists only for XProtect, so on Linux the distribution's `yt-dlp` and `deno` on PATH work. Make the helper venv with the system Python:
+
+  ```sh
+  python3 -m venv ~/.local/opt/kine-helper
+  ~/.local/opt/kine-helper/bin/pip install --upgrade pip "yt-dlp[default]"
+  ```
+
+To see the TUI on Linux from a herdr pane, split a pane, `herdr pane run` the built `target/debug/kine` in it, and read the screen with `herdr pane read --source visible`. Text capture does not show images: the log line `images: Kitty` says which protocol kinetube picked.
+
+GitHub Actions (`.github/workflows/ci.yml`) builds with `-D warnings` and runs `cargo test` on ubuntu-latest and macos-latest for every pull request.
 
 ## Settings
 
