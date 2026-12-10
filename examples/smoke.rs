@@ -28,7 +28,9 @@ async fn main() -> anyhow::Result<()> {
     let t = Instant::now();
     let home = y.feed(&Feed::Home).await?;
     println!("Home: {} Videos in {:.1?}", home.len(), t.elapsed());
-    anyhow::ensure!(home.len() >= 2, "Home returned fewer than 2 Videos");
+    // A live stream has no end, so stop cannot report one.
+    let home: Vec<_> = home.into_iter().filter(|v| v.duration.is_some()).collect();
+    anyhow::ensure!(home.len() >= 2, "Home returned fewer than 2 Videos that are not live");
     for v in home.iter().take(3) {
         println!("  {} · {} · {:?}", v.title, v.channel.as_deref().unwrap_or("?"), v.channel_url);
     }
@@ -92,10 +94,10 @@ struct QuitOnDrop(std::path::PathBuf);
 
 impl Drop for QuitOnDrop {
     fn drop(&mut self) {
-        let _ = std::process::Command::new("sh")
-            .arg("-c")
-            .arg(format!("echo '{{\"command\":[\"quit\"]}}' | nc -U -w 1 {}", self.0.display()))
-            .output();
+        use std::io::Write;
+        if let Ok(mut s) = std::os::unix::net::UnixStream::connect(&self.0) {
+            let _ = s.write_all(b"{\"command\":[\"quit\"]}\n");
+        }
     }
 }
 
