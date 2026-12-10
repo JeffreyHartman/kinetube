@@ -55,11 +55,12 @@ for line in sys.stdin:
 "#;
 
 /// A stand-in for the folder build: notes each run, prints the fixture
-/// after 0.3 s. Once `slow_prefetch` is called, a run at nice 10 (a
-/// Prefetch) notes its pid and never finishes.
+/// after 0.3 s. Once `slow_prefetch` is called, a run at a nice value other
+/// than its parent's (a Prefetch) notes its pid and never finishes. The test process
+/// is not always at nice 0: ananicy-cpp starts Linux desktop shells at -4.
 const FAKE_YTDLP: &str = r#"#!/bin/sh
 echo run >> "$KINE_FAKE_RUNS"
-if [ -e "$KINE_FAKE_RUNS.slow-prefetch" ] && [ "$(ps -o nice= -p $$ | tr -d ' ')" != "0" ]; then
+if [ -e "$KINE_FAKE_RUNS.slow-prefetch" ] && [ "$(ps -o nice= -p $$)" != "$(ps -o nice= -p $PPID)" ]; then
     echo $$ > "$KINE_FAKE_RUNS.slow"
     exec sleep 30
 fi
