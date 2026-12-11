@@ -7,7 +7,7 @@ A full-screen terminal YouTube client. The command is `kine`. It uses your own Y
 - [yt-dlp](https://github.com/yt-dlp/yt-dlp) and [deno](https://deno.com). yt-dlp uses deno to solve YouTube's JavaScript challenge.
 - A browser signed in to YouTube. yt-dlp reads its cookies. On macOS with Safari, the terminal app needs Full Disk Access.
 - **macOS:** [IINA](https://iina.io) in `/Applications` or `~/Applications`.
-- **Linux:** `mpv` on PATH, plus `wl-copy` or `xclip` for copying links.
+- **Linux:** `mpv` on PATH, plus `wl-copy` or `xclip` for copying links. On Arch, `sudo pacman -S --needed mpv yt-dlp deno wl-clipboard`.
 - A terminal that can show images (iTerm2, Kitty, WezTerm, or a Sixel terminal). Other terminals show thumbnails as colored blocks.
 
 ## Install
